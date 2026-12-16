@@ -34,7 +34,7 @@ pub fn build_from_copied_cdb(
         identity,
         host_name,
         catalog.persisted_media_anchor(),
-        copied_voice_memo_anchor(copied_cdb, catalog.database_pid())?,
+        copied_voice_memo_anchor_divergent(copied_cdb, catalog.database_pid())?,
     )
 }
 
