@@ -162,8 +162,12 @@ pub fn serialize(
             item.insert(name.into(), number.into());
         }
     }
-    // Native dates are optional. No host-library import/modified date has yet
-    // been established for this source; keep the envelope timestamp only.
+    // Native dates: the phone maps date_created into the catalogue's
+    // date_added column. Use the insertion time so date-added sorting is
+    // correct; the envelope carries the same timestamp.
+    let inserted_at: Value = Value::Date(imported_at.into());
+    item.insert("date_created".into(), inserted_at.clone());
+    item.insert("date_modified".into(), inserted_at);
     item.insert("is_song".into(), true.into());
     item.insert("remember_bookmark".into(), false.into());
     // A native album without artwork supplies this exact combination. A source's

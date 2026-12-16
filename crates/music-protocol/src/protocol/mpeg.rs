@@ -332,6 +332,13 @@ pub fn serialize_format(
             item_fields.insert(name.into(), u64::from(value).into());
         }
     }
+    // The phone maps these native item dates into the catalogue's date_added /
+    // date_modified columns. Leaving them out creates rows with date_added 0,
+    // which sort below every real import when Music is ordered by date added.
+    let inserted_at: Value = Value::Date(envelope.timestamp.into());
+    for name in ["date_created", "date_modified"] {
+        item_fields.insert(name.into(), inserted_at.clone());
+    }
     let own = dict([
         ("operation", "insert_track".into()),
         ("pid", (ids.track as i64).into()),
