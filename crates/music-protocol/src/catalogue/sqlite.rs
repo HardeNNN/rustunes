@@ -1741,6 +1741,22 @@ fn parse_catalog(
             },
         );
     }
+    // The phone keeps a zero-identity album-artist join for entries whose album
+    // artist it never recorded (observed: YouTube-ripped imports filed in a
+    // phone-owned album with no name). No row holds pid 0, so give that join a
+    // stable local placeholder instead of refusing the whole catalogue. Its sync
+    // identity stays 0, so such a track reports no artist identity and metadata
+    // edits on it remain refused.
+    unsynced_artists.insert(
+        0,
+        Artist {
+            internal_id: 0,
+            sync_id: 0,
+            name: String::new(),
+            sort_name: None,
+            live_track_count: 0,
+        },
+    );
     let mut albums = BTreeMap::new();
     let mut unsynced_albums = BTreeMap::new();
     let mut album_sync_ids = BTreeSet::new();
@@ -1911,21 +1927,33 @@ fn parse_catalog(
         ensure!(seen.insert(sync_id), "duplicate track sync identity");
         title_sorts.insert(sync_id, text.optional(row, "sort_title")?);
         comments.insert(sync_id, text.optional(row, "comment")?);
-        track_item_artists.insert(sync_id, integer(row, "item_artist_pid")?);
+        let item_artist_pid = integer(row, "item_artist_pid")?;
+        track_item_artists.insert(sync_id, item_artist_pid);
         ensure!(
             integer(row, "media_type")? == 8 && integer(row, "remote_location_id")? == 0,
             "unsupported nonlocal or nonmusic catalog item"
         );
         let internal_id = integer(row, "item_pid")?;
-        ensure!(
-            internal_id != 0 && integer(row, "item_artist_pid")? != 0,
-            "required track join identity is zero"
-        );
+        // item_artist_pid 0 is the phone's absent-artist join: the same import
+        // batch records no item_artist row either, so accept it and keep the
+        // displayed name empty rather than refusing the catalogue.
+        ensure!(internal_id != 0, "required track join identity is zero");
+        // The phone files entries it imported without metadata in an album of
+        // its own (sync_id 0), and a synced track of the library can sit in it.
+        // Resolve such an album from the unsynced map rather than refusing the
+        // catalogue; its sync identity stays 0.
+        let album_pid = integer(row, "album_pid")?;
         let album = albums
-            .get_mut(&integer(row, "album_pid")?)
+            .get_mut(&album_pid)
+            .or_else(|| unsynced_albums.get_mut(&album_pid))
             .context("track album join absent")?;
+        let album_artist_internal_id = integer(row, "album_artist_pid")?;
+        // A track can join an artist the phone made for itself (sync_id 0), one
+        // filed only in `unsynced_artists`; resolve it there rather than
+        // refusing the catalogue. The track's artist sync identity is then 0.
         let artist = artists
-            .get_mut(&integer(row, "album_artist_pid")?)
+            .get_mut(&album_artist_internal_id)
+            .or_else(|| unsynced_artists.get_mut(&album_artist_internal_id))
             .context("track artist join absent")?;
         ensure!(
             album.artist_internal_id == artist.internal_id,
@@ -2000,7 +2028,16 @@ fn parse_catalog(
             artist_sync_id: artist.sync_id,
             metadata: TrackMetadata {
                 title: text.required(row, "title")?,
-                artist: text.required(row, "artist")?,
+                artist: match text.optional(row, "artist")? {
+                    Some(name) => name,
+                    None => {
+                        ensure!(
+                            item_artist_pid == 0,
+                            "track artist label join absent"
+                        );
+                        String::new()
+                    }
+                },
                 album: text.cloned(&album.name)?,
                 album_artist: text.cloned(&artist.name)?,
                 genre,
@@ -2234,26 +2271,34 @@ fn stats_fingerprints(
     Ok((result, dates))
 }
 
-// Captures from the phone pin this exact scoped decimal mapping against every
-// baseline cache field and a traced artwork update. Source500 is a different
-// namespace.
-fn cache_id(row: &Row<'_>) -> Result<u32> {
+// Captures from the phone pin this scoped cache-ID mapping against every
+// baseline cache field and a traced artwork update. The phone spells a source300
+// token either as canonical unsigned decimal or as the signed 32-bit view of the
+// same u32 (`-9133390` is `4285833907`); older syncs used the signed spelling for
+// 714 of this phone's assets. Apple also writes cloud references (SHA-256 hashes
+// and image URLs) into the same column; those name no cache file. Source500 is a
+// different namespace.
+fn token_cache_id(row: &Row<'_>) -> Result<Option<u32>> {
     let ValueRef::Text(bytes) = row.get_ref("artwork_token")? else {
         bail!("source300 artwork token has nontext storage");
     };
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= 10 && bytes.iter().all(u8::is_ascii_digit),
-        "source300 artwork token is not bounded unsigned decimal"
-    );
-    let token = std::str::from_utf8(bytes)?;
-    let id: u32 = token
-        .parse()
-        .context("source300 artwork token exceeds u32")?;
-    ensure!(
-        id >= 100 && id.to_string() == token,
-        "source300 artwork token is reserved or noncanonical"
-    );
-    Ok(id)
+    ensure!(!bytes.is_empty(), "source300 artwork token is empty");
+    let token = std::str::from_utf8(bytes).context("source300 artwork token is not UTF-8")?;
+    Ok(parse_cache_token(token))
+}
+
+fn parse_cache_token(token: &str) -> Option<u32> {
+    let value: i64 = token.parse().ok()?;
+    if value.to_string() != token {
+        return None;
+    }
+    if (100..=i64::from(u32::MAX)).contains(&value) {
+        return u32::try_from(value).ok();
+    }
+    if (-(1i64 << 31)..=-1).contains(&value) {
+        return Some(value as i32 as u32);
+    }
+    None
 }
 
 /// Registrations of items and albums no sync made are counted, and their
@@ -2302,7 +2347,12 @@ fn parse_artwork(
                 .cached_rows += 1;
             continue;
         }
-        let id = cache_id(row)?;
+        let Some(id) = token_cache_id(row)? else {
+            // A cloud reference, not a local cached object: it can hold no
+            // occupied cache ID and no track of the library points at one.
+            inventory.unmapped_source300_token_rows += 1;
+            continue;
+        };
         let variant = integer(row, "artwork_variant_type")?;
         let artwork_type = integer(row, "artwork_type")?;
         let relative_path = match row.get_ref("relative_path")? {
@@ -2367,7 +2417,13 @@ fn parse_artwork(
                 .registration_rows += 1;
             continue;
         }
-        let id = cache_id(row)?;
+        let Some(id) = token_cache_id(row)? else {
+            // Same cloud namespace as above. Keep the registration bookkeeping
+            // above untouched: the track does own an artwork reference, it just
+            // names no cache ID this host can write or reuse.
+            inventory.unmapped_source300_token_rows += 1;
+            continue;
+        };
         inventory.source300_rows.registration_rows += 1;
         inventory.occupied_cache_ids.insert(id);
         let shape = (

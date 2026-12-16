@@ -447,9 +447,26 @@ impl<const OWN_PART: u64> AssetPolicy<'_, OWN_PART> {
         for asset in assets {
             let asset = dictionary(asset)?;
             exact_keys(asset, &["AssetID", "AssetType", "IsDownload", "Variant"])?;
+            let asset_type = text(asset, "AssetType")?;
             ensure!(
-                text(asset, "AssetType")? == "Music"
-                    && asset["IsDownload"].as_boolean() == Some(true),
+                asset["IsDownload"].as_boolean() == Some(true),
+                "unsupported asset class/direction"
+            );
+            // iOS 27 also lists Playlist assets in the Media manifest alongside
+            // Music tracks. They are not snapshot track identities, but the
+            // phone still expects an answer for every requested asset; validate
+            // the shape and decline it with the foreign assets.
+            if asset_type == "Playlist" {
+                let id = text(asset, "AssetID")?;
+                asset_pid(id)?;
+                let variant = child(asset, "Variant")?;
+                exact_keys(variant, &["AssetParts"])?;
+                number(variant, "AssetParts")?;
+                declined.push(id.to_owned());
+                continue;
+            }
+            ensure!(
+                asset_type == "Music",
                 "unsupported asset class/direction"
             );
             let id = text(asset, "AssetID")?;

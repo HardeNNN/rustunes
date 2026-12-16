@@ -89,8 +89,9 @@ fn report(status: &'static str, attempt: Option<&Attempt>) -> Report {
     }
 }
 
-/// Only a Started insert or cover of an ALAC track reaches read-only recovery.
-/// Every other outstanding attempt is reported locally.
+/// A Started insert or an ALAC cover reaches read-only recovery, as does any
+/// Started artwork update (MPEG, FLAC, WAV, AIFF included, through their own
+/// source reader). Every other outstanding attempt is reported locally.
 pub(crate) enum Dispatch {
     Local(Report),
     Started(Box<Attempt>),
@@ -100,7 +101,10 @@ pub(crate) fn dispatch(journal: &Journal) -> Result<Dispatch> {
     let Some(a) = journal.outstanding()? else {
         return Ok(Dispatch::Local(report("no_outstanding", None)));
     };
-    if a.state == AttemptState::ReconciliationRequired && a.prepared.content.source.is_alac() {
+    if a.state == AttemptState::ReconciliationRequired
+        && (a.prepared.content.source.is_alac()
+            || a.prepared.kind == AttemptKind::Artwork)
+    {
         return Ok(Dispatch::Started(Box::new(a)));
     }
     let mut out = report("uncertain", Some(&a));
@@ -324,12 +328,22 @@ where
         let audio_trace=options.trace.join("audio");create_trace(&audio_trace)?;
         let mut afc=Transfer::connect_bounded_readonly_summary(&provider,&audio_trace,control.deadline,operations as usize,Arc::clone(&control.cancelled)).await?;
         state.guard(&mut afc).await?;
-        let spool=options.trace.join("permanent-audio.m4a");
+        let prepared_source = &attempt.prepared.content.source;
+        let spool=options.trace.join(format!("permanent-audio.{}", prepared_source.format().extension()));
         let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&spool)?;
         let audio_hash=afc.read_exact(&attempt.prepared.content.path,audio_bytes,MAX_AUDIO,&mut file).await?;file.sync_all()?;
-        ensure!(audio_hash==attempt.prepared.content.source.full_file_sha256,"permanent audio differs from prepared full container");
-        ensure!(fingerprint::read(&spool)?==attempt.prepared.content.source,"permanent encoded audio fingerprint differs from prepared content");
-        let held=BoundSource::open(&spool,&attempt.prepared.content.source.require_alac()?)?;
+        ensure!(audio_hash==prepared_source.full_file_sha256,"permanent audio differs from prepared full container");
+        if prepared_source.is_alac() {
+            ensure!(fingerprint::read(&spool)?==*prepared_source,"permanent encoded audio fingerprint differs from prepared content");
+        } else {
+            let identity = music_protocol::media::mpeg::read(&spool)?.transferred_identity()?;
+            ensure!(identity==*prepared_source,"permanent encoded audio fingerprint differs from prepared content");
+        }
+        let held=if prepared_source.is_alac() {
+            BoundSource::open(&spool,&prepared_source.require_alac()?)?
+        } else {
+            BoundSource::open_observed(&spool,prepared_source.file_bytes,prepared_source.full_file_sha256)?
+        };
         let mut ordinary_attributes = None;
         let mut managed_preservation_required = false;
         let catalog_proof=match attempt.prepared.kind {
@@ -835,9 +849,14 @@ pub fn load_run(
                 && <[u8; 32]>::from(Sha256::digest(&bytes)) == art.sha256,
             "retained cover differs from reserved JPEG"
         );
+        let checksum_header = if attempt.prepared.content.source.format().mp4() {
+            music_protocol::media::artwork::MP4_CHECKSUM_HEADER
+        } else {
+            music_protocol::media::artwork::NON_MP4_CHECKSUM_HEADER
+        };
         Some(Cover {
             checksum: u32::try_from(bytes.len())?
-                .checked_add(17)
+                .checked_add(checksum_header)
                 .context("cover checksum overflow")?,
             sha256: art.sha256,
             bytes,
@@ -1169,6 +1188,10 @@ pub(crate) fn verify_transcript(
                 "retained outgoing session differs"
             );
             match command {
+                "Pong" => ensure!(
+                    root.len() == 2,
+                    "unsupported retained Pong"
+                ),
                 "RequestingSync" => {
                     ensure!(!request && !ready, "duplicate retained request");
                     let host = child(child(root, "Params")?, "HostInfo")?;
@@ -1321,9 +1344,24 @@ pub(crate) fn verify_transcript(
                     );
                     ended = Some(*hash);
                 }
+                "Ping" => ensure!(
+                    root.len() == 4 && uint(root, "Session")? == 2,
+                    "unsupported retained idle Ping"
+                ),
                 "Pong" | "Capabilities" => ensure!(!ready, "unexpected late handshake message"),
                 "SyncAllowed" | "InstalledAssets" | "AssetMetrics" | "Progress" => {
                     music_protocol::protocol::session::check_telemetry(root)?
+                }
+                "IdleExit" => {
+                    ensure!(
+                        complete
+                            && attempt.prepared.kind == AttemptKind::Artwork
+                            && terminal.is_none()
+                            && root.len() == 4
+                            && uint(root, "Session")? == 2,
+                        "retained idle exit before completed artwork"
+                    );
+                    ended = Some(*hash);
                 }
                 _ => anyhow::bail!("retained fault or unsupported incoming command"),
             }

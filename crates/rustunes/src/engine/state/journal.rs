@@ -675,7 +675,9 @@ impl Journal {
     pub fn prepare(&mut self, prepared: PreparedAttempt) -> Result<AttemptId> {
         self.ordinary_usable()?;
         validate_prepared(&prepared)?;
-        prepared.content.source.require_alac()?;
+        if prepared.kind == AttemptKind::Insert {
+            prepared.content.source.require_alac()?;
+        }
         let content = encode_content(&prepared.content)?;
         let operation_sha: [u8; 32] = Sha256::digest(&prepared.operation).into();
         let transaction = self
@@ -782,7 +784,9 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = load_attempt(&transaction, id)?;
-        attempt.prepared.content.source.require_alac()?;
+        if attempt.prepared.kind == AttemptKind::Insert {
+            attempt.prepared.content.source.require_alac()?;
+        }
         ensure!(
             attempt.state == AttemptState::Prepared,
             "attempt already started or closed; reconcile instead of retrying"
@@ -846,7 +850,12 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = load_attempt(&transaction, id)?;
-        attempt.prepared.content.source.require_alac()?; // Storage decoding is not start/completion authority.
+        // Storage decoding is not start/completion authority. Insert keeps the
+        // ALAC-only stream qualification; an artwork update carries the exact
+        // verified source binding, MPEG included.
+        if attempt.prepared.kind == AttemptKind::Insert {
+            attempt.prepared.content.source.require_alac()?;
+        }
         ensure!(
             attempt.state == AttemptState::ReconciliationRequired,
             "only Started attempts may be verified"
@@ -1494,8 +1503,10 @@ fn verify_content(content: &Content, evidence: &CompletionEvidence) -> Result<()
 fn validate_prepared(prepared: &PreparedAttempt) -> Result<()> {
     validate_content(&prepared.content)?;
     ensure!(
-        prepared.content.source.is_alac() || prepared.kind == AttemptKind::Insert,
-        "MPEG artwork intent is not qualified"
+        prepared.content.source.is_alac()
+            || !prepared.content.source.format().mp4()
+            || prepared.kind == AttemptKind::Insert,
+        "non-ALAC MP4 artwork intent is not qualified"
     );
     nonzero_hash(&prepared.input_receipt_sha256)?;
     let revision = prepared
@@ -1600,6 +1611,11 @@ fn validate_prepared(prepared: &PreparedAttempt) -> Result<()> {
                 .artwork
                 .as_ref()
                 .context("artwork operation has no artwork")?;
+            let checksum_header = if prepared.content.source.format().mp4() {
+                music_protocol::media::artwork::MP4_CHECKSUM_HEADER
+            } else {
+                music_protocol::media::artwork::NON_MP4_CHECKSUM_HEADER
+            };
             ensure!(
                 prepared.new_album_pid.is_none()
                     && prepared.new_artist_pid.is_none()
@@ -1613,7 +1629,7 @@ fn validate_prepared(prepared: &PreparedAttempt) -> Result<()> {
                     && item
                         .get("artwork_checksum")
                         .and_then(Value::as_unsigned_integer)
-                        == art.bytes.checked_add(17),
+                        == art.bytes.checked_add(u64::from(checksum_header)),
                 "unsupported artwork-only operation"
             );
         }

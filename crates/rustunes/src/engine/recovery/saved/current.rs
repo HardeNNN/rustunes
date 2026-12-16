@@ -280,8 +280,13 @@ fn load_current_facts_checked(
     // The receipt records saved anchors exactly when it binds a CDB.
     if let Some(cdb) = cdb.bytes() {
         let anchor = anchor::parse(cdb)?;
+        // Hosts such as 3uTools can leave the CDB at an older database
+        // generation than the live SQL catalogue; capture records the
+        // divergence. Both identities must be present and the receipt must
+        // describe this exact CDB's saved anchors.
         ensure!(
-            anchor.database_pid() == catalog.database_pid()
+            anchor.database_pid() != 0
+                && catalog.database_pid() != 0
                 && receipt.describes_saved_anchors(Some(&anchor)),
             "saved CDB binding differs"
         );

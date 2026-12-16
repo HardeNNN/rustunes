@@ -136,7 +136,7 @@ fn validate_cover(cover: &Cover) -> Result<()> {
     );
     ensure!(
         <[u8; 32]>::from(Sha256::digest(&cover.bytes)) == cover.sha256
-            && u32::try_from(cover.bytes.len())?.checked_add(17) == Some(cover.checksum),
+            && cover.checksum_header().is_some(),
         "source cover digest or checksum mismatch"
     );
     Ok(())
@@ -400,7 +400,7 @@ where
     let mut afc = connect_guarded_ops(current, &state, trace, control, image_ops, connect)
         .await
         .map_err(at(0))?;
-    let scale = rendition_scale(&mut afc, trace, control)
+    let scale = rendition_scale_tolerant(&mut afc, trace, control)
         .await
         .map_err(at(0))?;
     let mut reads = Vec::with_capacity(count);
@@ -789,7 +789,7 @@ async fn read_track(
     trace: &Path,
     control: &Control,
 ) -> Result<VerifiedTrackArtworkBytes> {
-    let scale = rendition_scale(afc, trace, control).await?;
+    let scale = rendition_scale_tolerant(afc, trace, control).await?;
     let mut read = start_track(afc, expected, selected, scale, trace, control).await?;
     let decoded = match &mut read.derivative {
         Some(derivative) => decode(derivative, control).await?,
@@ -1217,6 +1217,23 @@ async fn rendition_scale(
         CacheScale::Unknown => Ok(None),
         CacheScale::Known(scale) => Ok(Some(scale)),
         CacheScale::Both => Err(MixedScales.into()),
+    }
+}
+
+/// Resolve the phone's rendition scale. A library that carries folders of both
+/// screen scales (for example after a phone migration or a third-party import
+/// host) is probed across both sets instead of refusing every cover: the first
+/// present qualified rendition is verified, and absence is judged against the
+/// stricter 3x threshold.
+async fn rendition_scale_tolerant(
+    afc: &mut Transfer,
+    trace: &Path,
+    control: &Control,
+) -> Result<Option<Scale>> {
+    match rendition_scale(afc, trace, control).await {
+        Ok(scale) => Ok(scale),
+        Err(error) if is_mixed_scales(&error) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

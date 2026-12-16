@@ -48,6 +48,15 @@ pub struct Cover {
     pub checksum: u32,
 }
 impl Cover {
+    /// The Apple artwork checksum header this cover matches: 17 for an MP4
+    /// `data` atom, 1 for an ID3/FLAC picture payload, or `None`.
+    pub fn checksum_header(&self) -> Option<u32> {
+        let len = u32::try_from(self.bytes.len()).ok()?;
+        [MP4_CHECKSUM_HEADER, NON_MP4_CHECKSUM_HEADER]
+            .into_iter()
+            .find(|header| len.checked_add(*header) == Some(self.checksum))
+    }
+
     /// The image's type by its own bytes: PNG, GIF, BMP, TIFF or JPEG.
     pub fn mime(&self) -> &'static str {
         if self.bytes.starts_with(&crate::media::png::SIGNATURE) {
@@ -59,27 +68,33 @@ impl Cover {
     }
     /// The image's raster and format name when sync sends it converted.
     fn converted(&self) -> Result<Option<EmbeddedImage>> {
-        use crate::media::bitmap::Format;
-        let (format, (width, height)) = if self.mime() == "image/png" {
-            ("png", crate::media::png::dimensions(&self.bytes)?)
-        } else if let Some(format) = Format::of(&self.bytes) {
-            (
-                format.name(),
-                crate::media::bitmap::dimensions(&self.bytes, format)?,
-            )
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(EmbeddedImage {
-            format,
-            sha256: self.sha256,
-            width,
-            height,
-        }))
+        embedded_image(&self.bytes, self.sha256)
     }
 }
 
+/// The converted-cover facts for an embedded image, or `None` when the bytes
+/// are already JPEG (sent byte for byte).
+fn embedded_image(bytes: &[u8], sha256: [u8; 32]) -> Result<Option<EmbeddedImage>> {
+    use crate::media::bitmap::Format;
+    let (format, (width, height)) = if bytes.starts_with(&crate::media::png::SIGNATURE) {
+        ("png", crate::media::png::dimensions(bytes)?)
+    } else if let Some(format) = Format::of(bytes) {
+        (format.name(), crate::media::bitmap::dimensions(bytes, format)?)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(EmbeddedImage {
+        format,
+        sha256,
+        width,
+        height,
+    }))
+}
+
 pub fn read(path: &Path) -> Result<SourceArtwork> {
+    if crate::media::mpeg::is_other_audio(path) {
+        return read_other(path);
+    }
     let path_before = path
         .symlink_metadata()
         .context("reading artwork source attributes")?;
@@ -139,9 +154,52 @@ pub fn read(path: &Path) -> Result<SourceArtwork> {
     })
 }
 
+/// Read the one cover picture of a non-MP4 source (MP3, FLAC, WAV, AIFF).
+/// The source reader already validates the picture, and `read_front_cover`
+/// reopens the exact bytes it inspected. The sent checksum counts the picture
+/// payload plus one, matching Apple's own sync for an ID3 or FLAC cover.
+fn read_other(path: &Path) -> Result<SourceArtwork> {
+    let before = path
+        .symlink_metadata()
+        .context("reading artwork source attributes")?;
+    ensure!(
+        before.file_type().is_file(),
+        "artwork source must be a regular nonsymlink file"
+    );
+    let source = crate::media::mpeg::read(path)?;
+    let identity = source.transferred_identity()?;
+    let front = crate::media::mpeg::read_front_cover(path, &source)?;
+    ensure!(
+        same_file(&before, &path.symlink_metadata()?),
+        "source changed while reading artwork"
+    );
+    let (cover, embedded, left_out) = match front {
+        None => (
+            None,
+            None,
+            crate::media::mpeg::cover_left_out(&source.artwork),
+        ),
+        Some(image) => {
+            let bytes = image.bytes();
+            let embedded = embedded_image(bytes, Sha256::digest(bytes).into())?;
+            (Some(sent_cover(bytes, NON_MP4_CHECKSUM_HEADER)?), embedded, None)
+        }
+    };
+    Ok(SourceArtwork {
+        source_size: identity.file_bytes,
+        source_sha256: identity.full_file_sha256,
+        cover,
+        embedded,
+        left_out,
+    })
+}
+
 /// What an MP4 cover's checksum adds to its image length: the 16-byte `data`
 /// atom header and the picture count.
 pub const MP4_CHECKSUM_HEADER: u32 = 17;
+/// What an ID3 or FLAC cover's checksum adds to its image length: the picture
+/// count alone, with the image payload stored verbatim.
+pub const NON_MP4_CHECKSUM_HEADER: u32 = 1;
 
 /// The cover sync sends for an embedded image: a JPEG as it is, a PNG, GIF,
 /// BMP or TIFF as a JPEG ([`png::to_jpeg`], [`bitmap::to_jpeg`]), because the

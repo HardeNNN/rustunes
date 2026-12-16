@@ -142,12 +142,9 @@ fn validate_cover(cover: &Cover) -> Result<()> {
         digest == cover.sha256,
         "artwork bytes do not match their digest"
     );
-    let checksum = u32::try_from(cover.bytes.len())?
-        .checked_add(17)
-        .context("artwork checksum overflow")?;
     ensure!(
-        cover.checksum == checksum,
-        "artwork checksum does not match the single JPEG data atom"
+        cover.checksum_header().is_some(),
+        "artwork checksum does not match a single picture payload"
     );
     Ok(())
 }

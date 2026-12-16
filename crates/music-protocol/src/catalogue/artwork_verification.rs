@@ -76,6 +76,8 @@ fn recent_reset_projection(tracks: &[Track]) -> Vec<RecentPlayCountReset> {
 pub enum AlbumRegistrationDisposition {
     NewCache,
     UnchangedPreviousCache,
+    /// A phone-made album (sync_id 0) carries no album artwork registration.
+    NoRegistration,
 }
 
 #[derive(Serialize)]
@@ -84,7 +86,7 @@ pub struct VerifiedArtwork {
     pub target_track_id: String,
     pub target_album_id: String,
     pub prior_album_cache_id: Option<u32>,
-    pub current_album_cache_id: u32,
+    pub current_album_cache_id: Option<u32>,
     pub album_registration_disposition: AlbumRegistrationDisposition,
     pub permanent_album_original_equality_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,18 +216,20 @@ fn verify_policy(
         cache_id,
         listening,
     )?;
+    let prior_album_cache = before.artwork().album_cache_ids().get(&album_id).copied();
+    let current_album_cache = after.artwork().album_cache_ids().get(&album_id).copied();
+    let album_disposition = match current_album_cache {
+        None => AlbumRegistrationDisposition::NoRegistration,
+        Some(id) if id == cache_id => AlbumRegistrationDisposition::NewCache,
+        Some(_) => AlbumRegistrationDisposition::UnchangedPreviousCache,
+    };
     Ok(VerifiedArtwork {
         schema: "music-protocol.artwork-catalog-verification",
         target_track_id: format!("{target_sync_id:016x}"),
         target_album_id: format!("{album_id:016x}"),
-        prior_album_cache_id: before.artwork().album_cache_ids().get(&album_id).copied(),
-        current_album_cache_id: after.artwork().album_cache_ids()[&album_id],
-        album_registration_disposition: if after.artwork().album_cache_ids()[&album_id] == cache_id
-        {
-            AlbumRegistrationDisposition::NewCache
-        } else {
-            AlbumRegistrationDisposition::UnchangedPreviousCache
-        },
+        prior_album_cache_id: prior_album_cache,
+        current_album_cache_id: current_album_cache,
+        album_registration_disposition: album_disposition,
         permanent_album_original_equality_required: album_equality_required,
         album_verification_policy: (!album_equality_required)
             .then_some("independent_representative"),
@@ -238,8 +242,7 @@ fn verify_policy(
         prior_tracks_preserved: before.tracks().len(),
         prior_albums_preserved: before.albums().len(),
         prior_artists_preserved: before.artists().len(),
-        target_track_and_album_registrations_match: after.artwork().album_cache_ids()[&album_id]
-            == cache_id,
+        target_track_and_album_registrations_match: current_album_cache == Some(cache_id),
         other_supported_artwork_registrations_preserved: true,
         occupied_cache_ids_before: before.artwork().occupied_cache_ids().len(),
         occupied_cache_ids_after: after.artwork().occupied_cache_ids().len(),
@@ -537,17 +540,33 @@ fn rest_of_views(
     );
     let mut expected_track_art = before.track_art.clone();
     expected_track_art.insert(target.sync_id, cache);
-    let observed_album_cache = *after
-        .album_art
-        .get(&target.album_sync_id)
-        .context("target album artwork registration missing")?;
-    ensure!(
-        observed_album_cache == cache
-            || before.album_art.get(&target.album_sync_id) == Some(&observed_album_cache),
-        "target album cache is neither the new ID nor its unchanged prior ID"
-    );
+    // A phone-made album (sync_id 0) has no album artwork registration; only
+    // its track's own registration changes. Synced albums keep the requirement.
+    let observed_album_cache = if target.album_sync_id == 0 {
+        ensure!(
+            !after.album_art.contains_key(&0),
+            "phone-made album unexpectedly gained an artwork registration"
+        );
+        None
+    } else {
+        Some(
+            *after
+                .album_art
+                .get(&target.album_sync_id)
+                .context("target album artwork registration missing")?,
+        )
+    };
+    if let Some(observed_album_cache) = observed_album_cache {
+        ensure!(
+            observed_album_cache == cache
+                || before.album_art.get(&target.album_sync_id) == Some(&observed_album_cache),
+            "target album cache is neither the new ID nor its unchanged prior ID"
+        );
+    }
     let mut expected_album_art = before.album_art.clone();
-    expected_album_art.insert(target.album_sync_id, observed_album_cache);
+    if let Some(observed_album_cache) = observed_album_cache {
+        expected_album_art.insert(target.album_sync_id, observed_album_cache);
+    }
     ensure!(
         *after.track_art == expected_track_art && *after.album_art == expected_album_art,
         "artwork registrations differ from the target track and album update"
@@ -558,7 +577,7 @@ fn rest_of_views(
     // arrived registers an ID with no cached object; when every track and
     // album registering it takes the new cover, that ID leaves the namespace
     // with its last registration.
-    let album_moved = observed_album_cache == cache;
+    let album_moved = observed_album_cache == Some(cache);
     let track_prior = before.track_art.get(&target.sync_id);
     let album_prior = before
         .album_art

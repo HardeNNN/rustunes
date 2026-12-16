@@ -365,6 +365,21 @@ impl Scratch {
             let index = self.create(SHM, control)?;
             self.copies[index].mutable_cap = Some(cap);
         }
+        if wal_bytes.is_some() {
+            // A captured WAL can need recovery: before the read, SQLite rewrites
+            // its header and frames, and may unlink it afterwards. It is then a
+            // sidecar the read legitimately changes, so bound its growth instead
+            // of pinning the captured hash, exactly as for SHM above. The
+            // database copy keeps its hash.
+            let raw = u16::from_be_bytes([header[16], header[17]]);
+            let page = if raw == 1 { 65_536 } else { u64::from(raw) };
+            let frames = wal_bytes.unwrap_or(0).saturating_sub(32) / (page + 24);
+            let cap = wal_bytes.unwrap_or(0) + (frames + 64) * (page + 24);
+            if let Some(journal) = self.copies.get_mut(1) {
+                journal.complete = None;
+                journal.mutable_cap = Some(cap);
+            }
+        }
         self.check(control)
     }
 }

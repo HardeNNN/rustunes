@@ -726,10 +726,31 @@ async fn capture_inner_options(
         .transpose()?;
     check_capture(control)?;
     if let Some(anchors) = &anchors {
-        ensure!(
-            anchors.database_pid() == catalog.database_pid(),
-            "copied CDB and SQL catalogue identities differ"
-        );
+        // Apple Devices and iTunes write the CDB from the same database as the
+        // SQL catalogue. Some hosts (3uTools and its kin) leave a CDB from an
+        // older generation while the phone keeps evolving the SQL catalogue;
+        // the phone that reused artwork cache IDs has one such CDB. Artwork
+        // updates are planned from the SQL catalogue and proven on the live
+        // phone, and rustunes never writes the CDB, so a divergent but nonzero
+        // pair is recorded as evidence instead of aborting the capture.
+        if anchors.database_pid() != catalog.database_pid() {
+            ensure!(
+                anchors.database_pid() != 0 && catalog.database_pid() != 0,
+                "copied CDB and SQL catalogue identities differ"
+            );
+            private_write(
+                &trace.join("cdb-database-pid-divergence.txt"),
+                format!(
+                    "cdb_database_pid: {}\nsql_database_pid: {}\ncdb_sha256: {}\n",
+                    anchors.database_pid(),
+                    catalog.database_pid(),
+                    crate::engine::state::current::hex(
+                        &Sha256::digest(cdb.bytes().unwrap_or_default())
+                    ),
+                )
+                .as_bytes(),
+            )?;
+        }
     }
     let receipt = StateReceipt::describe(
         &identity,

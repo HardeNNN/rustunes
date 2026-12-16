@@ -54,6 +54,26 @@ pub fn copied_voice_memo_anchor(copied_cdb: Option<&[u8]>, database_pid: u64) ->
     Ok(saved.saved_voice_memo_anchor())
 }
 
+/// The saved VoiceMemo anchor of a bounded CDB copy when the host that wrote it
+/// left a different database generation than the live SQL catalogue. Both
+/// identities must be present; capture records the divergence as evidence.
+/// Only the qualified VoiceMemo anchor is retained: the stale CDB Media anchor
+/// is never substituted for the current SQL/Ready anchor.
+pub fn copied_voice_memo_anchor_divergent(
+    copied_cdb: Option<&[u8]>,
+    database_pid: u64,
+) -> Result<u32> {
+    let Some(copied_cdb) = copied_cdb else {
+        return Ok(QUALIFIED_VOICE_MEMO_ANCHOR);
+    };
+    let saved = crate::catalogue::anchor::parse(copied_cdb)?;
+    ensure!(
+        saved.database_pid() != 0 && database_pid != 0,
+        "saved CDB and current catalog database identities are absent"
+    );
+    Ok(saved.saved_voice_memo_anchor())
+}
+
 /// The only non-Media anchor qualified by the closed native and Linux sessions.
 pub const QUALIFIED_VOICE_MEMO_ANCHOR: u32 = 1;
 

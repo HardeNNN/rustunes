@@ -189,7 +189,7 @@ impl HeldState {
         // database PID the SQL catalogue's. Its Media anchor is stale and
         // never replaces the catalogue's.
         let cdb = current.cdb.captured_bytes("iTunesCDB")?;
-        let voice_memo = templates::copied_voice_memo_anchor(cdb, catalog.database_pid())?;
+        let voice_memo = templates::copied_voice_memo_anchor_divergent(cdb, catalog.database_pid())?;
         ensure!(
             voice_memo == QUALIFIED_VOICE_MEMO_ANCHOR,
             "copied CDB has an unqualified saved VoiceMemo anchor"

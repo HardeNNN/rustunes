@@ -397,9 +397,8 @@ impl Persisted for artwork::SourceArtwork {
                     bytes,
                 };
                 ensure!(
-                    u64::from(cover.checksum)
-                        == cover.bytes.len() as u64 + u64::from(artwork::MP4_CHECKSUM_HEADER),
-                    "source cache cover checksum does not match its length"
+                    cover.checksum_header().is_some(),
+                    "source cache cover checksum does not match a picture payload"
                 );
                 Some(cover)
             }

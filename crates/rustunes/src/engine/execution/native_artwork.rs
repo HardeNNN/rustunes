@@ -35,7 +35,7 @@ use music_protocol::catalogue::artwork_update;
 use music_protocol::catalogue::sqlite::Catalog;
 use music_protocol::media::artwork::{self, Cover};
 use music_protocol::media::artwork_inventory;
-use music_protocol::media::fingerprint::{self, SourceFingerprint};
+use music_protocol::media::fingerprint::{self, SourceFingerprint, TransferredSource};
 use music_protocol::protocol::session::{self, Session};
 use music_protocol::protocol::transfer::{
     MAX_ASSET, MAX_AUDIO, MAX_BOUNDED_OPS, METADATA, SIGNATURE, Transfer, hex,
@@ -118,11 +118,75 @@ fn next_cache(
         .context("artwork cache namespace exhausted")
 }
 
+/// The exact current source file a cover comes from, in whichever container it
+/// is stored: ALAC/AAC M4A through the MP4 fingerprint reader, every other
+/// supported format (MP3, FLAC, WAV, AIFF) through the generic source reader.
+/// The journal already stores this distinction as a `TransferredSource`.
+pub(crate) enum DesiredSource {
+    Alac(SourceFingerprint),
+    Transferred(TransferredSource),
+}
+
+impl DesiredSource {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        if music_protocol::media::mpeg::is_other_audio(path) {
+            Ok(Self::Transferred(
+                music_protocol::media::mpeg::read(path)?.transferred_identity()?,
+            ))
+        } else {
+            Ok(Self::Alac(fingerprint::read(path)?))
+        }
+    }
+
+    pub(crate) fn file_bytes(&self) -> u64 {
+        match self {
+            Self::Alac(source) => source.file_bytes,
+            Self::Transferred(source) => source.file_bytes,
+        }
+    }
+
+    pub(crate) fn full_file_sha256(&self) -> [u8; 32] {
+        match self {
+            Self::Alac(source) => source.full_file_sha256,
+            Self::Transferred(source) => source.full_file_sha256,
+        }
+    }
+
+    pub(crate) fn transferred(&self) -> TransferredSource {
+        match self {
+            Self::Alac(source) => source.clone().into(),
+            Self::Transferred(source) => source.clone(),
+        }
+    }
+
+    /// Whether this is the same bytes and encoded audio as a journal source.
+    pub(crate) fn matches(&self, other: &TransferredSource) -> bool {
+        match self {
+            Self::Alac(source) => source == other,
+            Self::Transferred(source) => source == other,
+        }
+    }
+
+    /// Whether this holds the same encoded audio. A cover or tag edit changes
+    /// the full-file hash without touching the encoded audio, so artwork
+    /// validation uses this and not [`Self::matches`].
+    pub(crate) fn audio_matches(&self, other: &TransferredSource) -> bool {
+        self.transferred().audio == other.audio
+    }
+
+    pub(crate) fn as_alac(&self) -> Option<&SourceFingerprint> {
+        match self {
+            Self::Alac(source) => Some(source),
+            Self::Transferred(_) => None,
+        }
+    }
+}
+
 pub struct ArtworkUpdate<'a, 'catalog> {
     pub attempt: AttemptId,
     pub source: &'a Path,
     /// Current desired source, not the journal's transferred audio container.
-    pub desired_source: &'a SourceFingerprint,
+    pub desired_source: &'a DesiredSource,
     pub state: &'a FreshArtworkState<'catalog>,
     pub host_name: &'a str,
     /// Must not exist; all partial evidence is retained on failure.
@@ -176,16 +240,22 @@ where
     );
     let prepared = &attempt.prepared;
     let state = update.state;
-    let source = BoundSource::open(update.source, update.desired_source)?;
-    let current = fingerprint::read(update.source)?;
+    let desired = update.desired_source;
+    let source = BoundSource::open_observed(
+        update.source,
+        desired.file_bytes(),
+        desired.full_file_sha256(),
+    )?;
+    let current = DesiredSource::read(update.source)?;
     ensure!(
-        current == *update.desired_source,
+        current.matches(&desired.transferred()),
         "desired source fingerprint changed"
     );
     let art = artwork::read(update.source)?;
     source.check()?;
     ensure!(
-        art.source_size == current.file_bytes && art.source_sha256 == current.full_file_sha256,
+        art.source_size == current.file_bytes()
+            && art.source_sha256 == current.full_file_sha256(),
         "artwork source differs from validated source"
     );
     let cover = art
@@ -293,8 +363,8 @@ where
         drop(afc);
         let mut evidence = ArtworkEvidence {
             content: prepared.content.clone(),
-            desired_source_sha256: current.full_file_sha256,
-            desired_source_bytes: current.file_bytes,
+            desired_source_sha256: current.full_file_sha256(),
+            desired_source_bytes: current.file_bytes(),
             operation_sha256: Sha256::digest(permit.operation()).into(),
             ready_receipt_sha256: ready,
             terminal_receipt_sha256: terminal,
@@ -332,7 +402,7 @@ fn validate_preparation(
     journal: &Journal,
     prepared: &PreparedAttempt,
     state: &FreshArtworkState<'_>,
-    desired: &SourceFingerprint,
+    desired: &DesiredSource,
     cover: &Cover,
 ) -> Result<()> {
     journal.ensure_identity(&Identity::new(
@@ -353,7 +423,7 @@ fn validate_preparation(
     );
     let content = &prepared.content;
     ensure!(
-        desired.audio == content.source.audio,
+        desired.audio_matches(&content.source),
         "desired source encoded audio differs from transferred audio"
     );
     ensure!(
@@ -506,7 +576,7 @@ fn binary(dictionary: Dictionary) -> Result<Vec<u8>> {
 fn input_receipt(
     prepared: &PreparedAttempt,
     state: &FreshArtworkState<'_>,
-    desired: &SourceFingerprint,
+    desired: &DesiredSource,
 ) -> Result<Vec<u8>> {
     let art = prepared
         .content
@@ -541,7 +611,7 @@ fn input_receipt(
     );
     d.insert(
         "DesiredSourceSHA256".into(),
-        hex(&desired.full_file_sha256).into(),
+        hex(&desired.full_file_sha256()).into(),
     );
     d.insert(
         "TransferredAudioSHA256".into(),
@@ -549,9 +619,9 @@ fn input_receipt(
     );
     d.insert(
         "EncodedAudioSHA256".into(),
-        hex(&desired.audio.sha256).into(),
+        hex(&desired.transferred().audio.sha256).into(),
     );
-    d.insert("DesiredSourceBytes".into(), desired.file_bytes.into());
+    d.insert("DesiredSourceBytes".into(), desired.file_bytes().into());
     d.insert(
         "ArtworkDBBytes".into(),
         state

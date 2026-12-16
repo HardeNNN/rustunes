@@ -61,20 +61,20 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
         journal.outstanding()?.is_none(),
         "unfinished journal operation requires reconciliation before an artwork update"
     );
-    let desired = fingerprint::read(options.file)?;
+    let desired = native_artwork::DesiredSource::read(options.file)?;
     if let Some(expected) = options.expected_source {
         ensure!(
-            &desired == expected,
+            desired.matches(&expected.clone().into()),
             "source changed after sync planning; cover update refused"
         );
     }
     let binding = journal
-        .lookup_active_verified(&desired.audio)?
+        .lookup_active_verified(&desired.transferred().audio)?
         .context("source has no active verified journal binding; verify or sync its audio first")?;
     let source_art = artwork::read(options.file)?;
     ensure!(
-        source_art.source_size == desired.file_bytes
-            && source_art.source_sha256 == desired.full_file_sha256,
+        source_art.source_size == desired.file_bytes()
+            && source_art.source_sha256 == desired.full_file_sha256(),
         "source changed during artwork inspection"
     );
     let cover = source_art
@@ -111,11 +111,14 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
         "verified target path or audio size changed"
     );
     if options.pending_cover_only {
+        let alac = desired
+            .as_alac()
+            .context("add-only cover proof requires an ALAC source")?;
         ensure!(
             crate::engine::planning::additive::owes_cover(
                 &current.catalog,
                 target.sync_id,
-                &desired,
+                alac,
                 &binding,
                 false
             ),
@@ -178,7 +181,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
     let mut input = serde_json::json!({"schema":"rustunes.artwork-input","device_sha256":hex(&identity.device_digest()),
         "library_sha256":hex(&identity.library_digest()),"current_state_receipt_sha256":hex(&current.receipt_sha256),
         "track_id":format!("{:016x}",target.sync_id),"album_id":format!("{:016x}",target.album_sync_id),"cache_id":cache,
-        "desired_source_sha256":hex(&desired.full_file_sha256),"transferred_audio_sha256":hex(&binding.content.source.full_file_sha256),
+        "desired_source_sha256":hex(&desired.full_file_sha256()),"transferred_audio_sha256":hex(&binding.content.source.full_file_sha256),
         "cover_sha256":hex(&cover.sha256),"cover_bytes":cover.bytes.len(),"operation_sha256":hex(&Sha256::digest(&operation)),
         "media_revision":current.catalog.persisted_media_anchor()+1,"audio_retransfer":false,"phone_deletions":0,
         "artwork_verification":"exact_track_source_and_decoded_derivative",
