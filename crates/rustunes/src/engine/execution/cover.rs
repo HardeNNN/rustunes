@@ -1,8 +1,7 @@
 //! Apply one source cover to its already verified journal track. Audio is not
 //! retransferred. Completion requires independent SQL and permanent-image proof.
 use std::{
-    fs::{self, File},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    fs,
     path::Path,
     sync::Arc,
     time::SystemTime,
@@ -81,15 +80,14 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
         .cover
         .context("source contains no supported embedded JPEG or PNG cover")?;
     require_decoder()?;
-    fs::DirBuilder::new().mode(0o700).create(options.trace)?;
-    File::open(
+    crate::platform::create_private_dir(options.trace)?;
+    crate::platform::sync_dir(
         options
             .trace
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+    )?;
     let capture_control = engine.control(120);
     let current = current::capture_with_artwork_controlled(
         &options.trace.join("before"),
@@ -151,7 +149,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
             &options.trace.join("unchanged.json"),
             &serde_json::to_vec_pretty(&proof)?,
         )?;
-        File::open(options.trace)?.sync_all()?;
+        crate::platform::sync_dir(options.trace)?;
         engine.emit(Event::CoverFinished(CoverResult::Unchanged))?;
         return Ok(CoverResult::Unchanged);
     }
@@ -199,7 +197,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
     }
     let bytes = serde_json::to_vec_pretty(&input)?;
     private_write(&options.trace.join("input.json"), &bytes)?;
-    File::open(options.trace)?.sync_all()?;
+    crate::platform::sync_dir(options.trace)?;
     if !possible_skip_resets.is_empty() || !possible_recent_resets.is_empty() {
         engine.emit(Event::ArtworkRecentCountResets {
             plays: &possible_recent_resets,
@@ -295,7 +293,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<CoverRe
         "phone_deletions":0,"music_played_during_run":taken != Window::SameRun});
     let bytes = serde_json::to_vec_pretty(&receipt)?;
     private_write(&options.trace.join("verified.json"), &bytes)?;
-    File::open(options.trace)?.sync_all()?;
+    crate::platform::sync_dir(options.trace)?;
     journal.complete(
         pending.permit,
         CompletionEvidence {
@@ -373,10 +371,20 @@ pub(crate) fn cancel_unstarted(snapshot: &Path, journal: &Path) -> Result<bool> 
 
 /// Fail before any transfer when the required image decoder is unavailable.
 pub fn require_decoder() -> Result<()> {
+    let binary = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let available = std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|directory| {
-            fs::metadata(directory.join("ffmpeg"))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            fs::metadata(directory.join(binary)).is_ok_and(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.is_file() && m.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    m.is_file()
+                }
+            })
         })
     });
     ensure!(
@@ -384,4 +392,179 @@ pub fn require_decoder() -> Result<()> {
         "FFmpeg is required for permanent artwork verification; install ffmpeg before syncing covers"
     );
     Ok(())
+}
+
+pub(crate) struct ClearOptions<'a> {
+    pub(crate) tracks: &'a [u64],
+    pub(crate) state: &'a Path,
+    pub(crate) host_name: &'a str,
+    pub(crate) seconds: u64,
+    pub(crate) dry_run: bool,
+    pub(crate) include_cache_id: bool,
+}
+
+pub(crate) struct ClearOutcome {
+    pub(crate) targets: Vec<u64>,
+    pub(crate) skipped_blank: Vec<u64>,
+    pub(crate) cleared: Vec<u64>,
+    pub(crate) still_present: Vec<u64>,
+    pub(crate) peers_checked: usize,
+    pub(crate) peers_intact: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) run_dir: std::path::PathBuf,
+}
+
+struct ClearOp {
+    op: Vec<u8>,
+    sig: [u8; 21],
+}
+
+impl music_protocol::protocol::session::StartedOperation for ClearOp {
+    fn operation(&self) -> &[u8] {
+        &self.op
+    }
+    fn signature(&self) -> &[u8; 21] {
+        &self.sig
+    }
+}
+
+/// Clear embedded cover links on one or more existing tracks in place via a
+/// metadata-only `update_track` session, then verify readback in `MediaLibrary.sqlitedb`.
+pub(crate) async fn clear(options: ClearOptions<'_>, engine: &Engine) -> Result<ClearOutcome> {
+    engine.check()?;
+    ensure!(!options.tracks.is_empty(), "specify at least one track ID");
+    let runs_dir = options.state.join("runs");
+    fs::create_dir_all(&runs_dir)?;
+    let run_dir = removal_batch::next_directory(&runs_dir, "clear-cover")?;
+    crate::platform::create_private_dir(&run_dir)?;
+
+    let control = engine.control(options.seconds);
+    let before_dir = run_dir.join("before");
+    let (identity, before) = removal_batch::capture_fresh(&before_dir, &control).await?;
+
+    let before_art = before.current.catalog.artwork().track_cache_ids();
+    let before_reg = before
+        .current
+        .catalog
+        .artwork()
+        .tracks_with_artwork_registration();
+    let mut targets = Vec::new();
+    let mut skipped_blank = Vec::new();
+    let mut target_tokens = std::collections::BTreeSet::new();
+    for &id in options.tracks {
+        if before_reg.contains(&id) || before_art.contains_key(&id) {
+            targets.push(id);
+            if let Some(&cache_id) = before_art.get(&id) {
+                target_tokens.insert(cache_id);
+            }
+        } else {
+            skipped_blank.push(id);
+        }
+    }
+    let target_set: std::collections::BTreeSet<u64> = targets.iter().copied().collect();
+    let shared_peers: Vec<(u64, u32)> = before_art
+        .iter()
+        .filter(|(id, tok)| !target_set.contains(id) && target_tokens.contains(tok))
+        .map(|(&id, &tok)| (id, tok))
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(ClearOutcome {
+            targets,
+            skipped_blank,
+            cleared: Vec::new(),
+            still_present: Vec::new(),
+            peers_checked: 0,
+            peers_intact: true,
+            dry_run: options.dry_run,
+            run_dir,
+        });
+    }
+
+    let operation = artwork_update::prepare_clear(
+        &before.current.catalog,
+        &targets,
+        options.include_cache_id,
+        SystemTime::now(),
+    )?;
+    let input = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema": "rustunes.artwork-clear-input",
+        "base_anchor": before.anchor(),
+        "include_cache_id": options.include_cache_id,
+        "tracks": targets.iter().map(|t| format!("{t:016x}")).collect::<Vec<_>>(),
+        "operation_sha256": hex(&Sha256::digest(&operation)),
+    }))?;
+    private_write(&run_dir.join("input.json"), &input)?;
+    private_write(&run_dir.join("operation.plist"), &operation)?;
+
+    if options.dry_run {
+        return Ok(ClearOutcome {
+            targets,
+            skipped_blank,
+            cleared: Vec::new(),
+            still_present: Vec::new(),
+            peers_checked: shared_peers.len(),
+            peers_intact: true,
+            dry_run: true,
+            run_dir,
+        });
+    }
+
+    let input_hash: [u8; 32] = Sha256::digest(&input).into();
+    let send_dir = run_dir.join("send");
+    let wire = removal_batch::send_metadata_only(
+        &before,
+        &operation,
+        removal_batch::Requests::Refuse(targets[0]),
+        input_hash,
+        options.host_name,
+        &send_dir,
+        &control,
+        |_ready, sig| {
+            Ok(ClearOp {
+                op: operation.clone(),
+                sig,
+            })
+        },
+    )
+    .await;
+    match wire {
+        removal_batch::Sent::Unsent(err) => return Err(err),
+        removal_batch::Sent::Started(Err(err)) => return Err(err),
+        removal_batch::Sent::Started(Ok(_)) => {}
+    }
+
+    let after_control = engine.control(120);
+    let after = current::capture_with_artwork_controlled(
+        &run_dir.join("after"),
+        &identity,
+        after_control.deadline,
+        Arc::clone(&after_control.cancelled),
+    )
+    .await?;
+    let after_art = after.catalog.artwork().track_cache_ids();
+    let after_reg = after.catalog.artwork().tracks_with_artwork_registration();
+    let mut cleared = Vec::new();
+    let mut still_present = Vec::new();
+    for &id in &targets {
+        if after_reg.contains(&id) || after_art.contains_key(&id) {
+            still_present.push(id);
+        } else {
+            cleared.push(id);
+        }
+    }
+    let peers_intact = shared_peers
+        .iter()
+        .all(|(peer_id, old_tok)| after_art.get(peer_id) == Some(old_tok));
+
+    Ok(ClearOutcome {
+        targets,
+        skipped_blank,
+        cleared,
+        still_present,
+        peers_checked: shared_peers.len(),
+        peers_intact,
+        dry_run: false,
+        run_dir,
+    })
 }

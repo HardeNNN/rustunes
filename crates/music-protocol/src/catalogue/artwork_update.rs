@@ -42,6 +42,87 @@ pub fn prepare(
     )
 }
 
+/// Serialize a metadata-only envelope that clears embedded artwork links on one
+/// or more existing local Music tracks at persisted anchor + 1.
+pub fn prepare_clear(
+    catalog: &Catalog,
+    track_sync_ids: &[u64],
+    include_cache_id: bool,
+    timestamp: SystemTime,
+) -> Result<Vec<u8>> {
+    ensure!(!track_sync_ids.is_empty(), "artwork clear has no target tracks");
+    let database = catalog.database_pid();
+    let primary_container = catalog.primary_container_pid();
+    ensure!(
+        database != 0 && primary_container != 0,
+        "artwork catalog identity is absent"
+    );
+    let revision = catalog
+        .persisted_media_anchor()
+        .checked_add(1)
+        .context("Media anchor exhausted")?;
+
+    let mut db_info = Dictionary::new();
+    db_info.insert(
+        "primary_container_pid".into(),
+        (primary_container as i64).into(),
+    );
+    let mut db_update = Dictionary::new();
+    db_update.insert("pid".into(), (database as i64).into());
+    db_update.insert("operation".into(), "update_db_info".into());
+    db_update.insert("db_info".into(), Value::Dictionary(db_info));
+
+    let mut operations = Vec::with_capacity(track_sync_ids.len() + 1);
+    operations.push(Value::Dictionary(db_update));
+
+    let mut seen = std::collections::BTreeSet::new();
+    for &sync_id in track_sync_ids {
+        ensure!(
+            seen.insert(sync_id),
+            "artwork clear target {sync_id:#018x} is duplicated"
+        );
+        let track = target(catalog.tracks(), sync_id)?;
+        let availability = &track.availability;
+        ensure!(
+            !availability.is_placeholder
+                && availability.is_library_added
+                && availability.has_non_purgeable_asset
+                && availability.is_supported_type,
+            "artwork target is not an available supported library track"
+        );
+        ensure!(
+            track.metadata.file_size > 0 && track.metadata.total_time_ms > 0,
+            "artwork target audio metadata is empty"
+        );
+        local_music_path(
+            track
+                .afc_path
+                .as_deref()
+                .context("artwork target has no local media path")?,
+        )?;
+
+        let mut item = Dictionary::new();
+        if include_cache_id {
+            item.insert("artwork_cache_id".into(), 0u32.into());
+        }
+        item.insert("artwork_checksum".into(), 0u32.into());
+        let mut update = Dictionary::new();
+        update.insert("operation".into(), "update_track".into());
+        update.insert("pid".into(), (track.sync_id as i64).into());
+        update.insert("item".into(), Value::Dictionary(item));
+        operations.push(Value::Dictionary(update));
+    }
+
+    crate::protocol::operations::ensure_within(operations.len())?;
+    let mut envelope = Dictionary::new();
+    envelope.insert("revision".into(), revision.into());
+    envelope.insert("timestamp".into(), Value::Date(timestamp.into()));
+    envelope.insert("operations".into(), Value::Array(operations));
+    let mut bytes = Vec::new();
+    Value::Dictionary(envelope).to_writer_binary(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn target(tracks: &[Track], sync_id: u64) -> Result<&Track> {
     ensure!(sync_id != 0, "artwork target sync identity is zero");
     let mut matches = tracks.iter().filter(|track| track.sync_id == sync_id);

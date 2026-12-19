@@ -145,6 +145,23 @@ enum MetadataCommand {
         #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..=1800))]
         seconds: u64,
     },
+    /// Clear embedded cover links on one or more tracks in place.
+    ClearCover {
+        #[arg(required = true, value_parser = library_view::parse_id)]
+        tracks: Vec<u64>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Show planned targets without sending.
+        #[arg(long)]
+        dry_run: bool,
+        /// Omit artwork_cache_id and send only artwork_checksum = 0.
+        #[arg(long)]
+        omit_cache_id: bool,
+        #[arg(long, default_value = "rustunes")]
+        host_name: String,
+        #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..=1800))]
+        seconds: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -839,7 +856,9 @@ fn run_state(command: &Command) -> Option<PathBuf> {
         | Command::Apply { state_dir, .. }
         | Command::Init { state_dir, .. }
         | Command::Metadata {
-            action: MetadataCommand::Set { state_dir, .. },
+            action:
+                MetadataCommand::Set { state_dir, .. }
+                | MetadataCommand::ClearCover { state_dir, .. },
         } => state_dir.clone(),
         Command::Prune { options, .. }
         | Command::Delete { options, .. }
@@ -913,7 +932,7 @@ fn reaches_phone(command: &Command) -> bool {
     matches!(
         command,
         Command::Metadata {
-            action: MetadataCommand::Set { .. },
+            action: MetadataCommand::Set { .. } | MetadataCommand::ClearCover { .. },
         } | Command::Prune { .. }
             | Command::Delete { .. }
             | Command::Clear { .. }
@@ -1493,6 +1512,55 @@ async fn dispatch(cli: Cli, engine: &engine::Engine) -> Result<ExitCode> {
             };
             if !engine.scope(metadata_set::run(request, engine)).await? {
                 return Ok(ExitCode::from(3));
+            }
+        }
+        Command::Metadata {
+            action:
+                MetadataCommand::ClearCover {
+                    tracks,
+                    state_dir,
+                    dry_run,
+                    omit_cache_id,
+                    host_name,
+                    seconds,
+                },
+        } => {
+            let state = state_dir.map(Ok).unwrap_or_else(default_state_directory)?;
+            let outcome = engine
+                .scope(crate::engine::execution::cover::clear(
+                    crate::engine::execution::cover::ClearOptions {
+                        tracks: &tracks,
+                        state: &state,
+                        host_name: &host_name,
+                        seconds,
+                        dry_run,
+                        include_cache_id: !omit_cache_id,
+                    },
+                    engine,
+                ))
+                .await?;
+            if outcome.dry_run {
+                println!(
+                    "Dry run: {} track(s) with covers to clear ({} already blank, {} shared peer(s)); run dir {}",
+                    outcome.targets.len(),
+                    outcome.skipped_blank.len(),
+                    outcome.peers_checked,
+                    outcome.run_dir.display()
+                );
+            } else {
+                println!(
+                    "Cleared {}/{} track cover(s) ({} still present, {} already blank, shared peers intact: {} [{} checked]); run dir {}",
+                    outcome.cleared.len(),
+                    outcome.targets.len(),
+                    outcome.still_present.len(),
+                    outcome.skipped_blank.len(),
+                    outcome.peers_intact,
+                    outcome.peers_checked,
+                    outcome.run_dir.display()
+                );
+                if !outcome.still_present.is_empty() || !outcome.peers_intact {
+                    return Ok(ExitCode::from(3));
+                }
             }
         }
         Command::Status {
@@ -2647,9 +2715,25 @@ fn default_state_directory() -> Result<PathBuf> {
         anyhow::ensure!(path.is_absolute(), "XDG_STATE_HOME must be absolute");
         return Ok(path.join("rustunes"));
     }
-    let home = PathBuf::from(std::env::var_os("HOME").context("set --state-dir or HOME")?);
-    anyhow::ensure!(home.is_absolute(), "HOME must be absolute; use --state-dir");
-    Ok(home.join(".local/state/rustunes"))
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(local);
+            anyhow::ensure!(path.is_absolute(), "LOCALAPPDATA must be absolute");
+            return Ok(path.join("rustunes"));
+        }
+        let home = PathBuf::from(
+            std::env::var_os("USERPROFILE").context("set --state-dir, LOCALAPPDATA or USERPROFILE")?,
+        );
+        anyhow::ensure!(home.is_absolute(), "USERPROFILE must be absolute; use --state-dir");
+        Ok(home.join(".local").join("state").join("rustunes"))
+    }
+    #[cfg(not(windows))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").context("set --state-dir or HOME")?);
+        anyhow::ensure!(home.is_absolute(), "HOME must be absolute; use --state-dir");
+        Ok(home.join(".local/state/rustunes"))
+    }
 }
 
 async fn remove(
