@@ -20,7 +20,7 @@ use music_protocol::media::metadata::ProjectedFields;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Serialize)]
 pub struct ManagedAudioReplacement {
@@ -530,10 +530,14 @@ fn checked(
                     "original source symlink ancestor"
                 );
             }
-            ensure!(
-                fs::symlink_metadata(&retained)?.nlink() == 1,
-                "original source hardlink refused"
-            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    fs::symlink_metadata(&retained)?.nlink() == 1,
+                    "original source hardlink refused"
+                );
+            }
             source_attribution::check(
                 &context.journal,
                 association.reference(),

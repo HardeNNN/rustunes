@@ -24,10 +24,8 @@ use music_protocol::protocol::transfer::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
     future::Future,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc,
@@ -212,11 +210,7 @@ where
         Some(provider)
     };
     create_trace(trace)?;
-    let mut progress = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(trace.join("progress.jsonl"))?;
+    let mut progress = crate::platform::open_private_new(&trace.join("progress.jsonl"))?;
     report(trace, "intent.json", &prepared.report)?;
     let result: Result<()> = async {
         // The capture a batch or group reads over once a guard found the

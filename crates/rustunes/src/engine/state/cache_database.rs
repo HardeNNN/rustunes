@@ -7,9 +7,8 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::Duration,
 };
@@ -36,10 +35,7 @@ impl std::error::Error for Unfamiliar {}
 /// Open the cache database, creating it on first use.
 pub(crate) fn open(directory: &Path, schema: &Schema) -> Result<Connection> {
     let label = schema.label;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
+    crate::platform::create_private_dir_all(directory)
         .with_context(|| format!("creating {label}"))?;
     let path = directory.join(schema.file);
     match connect(&path, schema) {
@@ -64,13 +60,17 @@ fn rebuildable(error: &anyhow::Error) -> bool {
 fn connect(path: &Path, schema: &Schema) -> Result<Connection> {
     let label = schema.label;
     // Create the file private; SQLite gives its -wal and -shm files the same mode.
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _touch = opts
         .open(path)
         .with_context(|| format!("creating {label} database"))?;
+    drop(_touch);
     let mut c = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

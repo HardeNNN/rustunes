@@ -4,14 +4,18 @@ use super::{ReadControl, SCRATCH_SEQUENCE, check_control, copy_source_checked, u
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+#[cfg(unix)]
+use std::{
     ffi::CString,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::Metadata,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
-    sync::atomic::Ordering,
 };
 
 const DB: &str = "MediaLibrary.sqlitedb";
@@ -39,7 +43,11 @@ pub(super) fn with_scratch<T>(
     }
 }
 
-fn identity(a: &Metadata, b: &Metadata) -> bool {
+#[cfg(unix)]
+mod platform {
+    use super::*;
+
+    fn identity(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.mode() == b.mode()
@@ -383,35 +391,202 @@ impl Scratch {
         self.check(control)
     }
 }
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Only positively matched files are unlinked through our held child.
-        // A renamed directory is safe to clean; a replacement name is not ours.
-        for copy in &self.copies {
-            if let (Ok(held), Ok(Some(named))) =
-                (copy.file.metadata(), named(&self.directory, &copy.name))
-                && identity(&copy.metadata, &held)
-                && matches(&held, &named)
-                && held.nlink() == 1
-            {
-                unsafe {
-                    libc::unlinkat(self.directory.as_raw_fd(), copy.name.as_ptr(), 0);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Only positively matched files are unlinked through our held child.
+            // A renamed directory is safe to clean; a replacement name is not ours.
+            for copy in &self.copies {
+                if let (Ok(held), Ok(Some(named))) =
+                    (copy.file.metadata(), named(&self.directory, &copy.name))
+                    && identity(&copy.metadata, &held)
+                    && matches(&held, &named)
+                    && held.nlink() == 1
+                {
+                    unsafe {
+                        libc::unlinkat(self.directory.as_raw_fd(), copy.name.as_ptr(), 0);
+                    }
                 }
             }
-        }
-        if let Ok(Some(named)) = named(&self.parent, &self.name)
-            && matches(&self.metadata, &named)
-        {
-            unsafe {
-                libc::unlinkat(
-                    self.parent.as_raw_fd(),
-                    self.name.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                );
+            if let Ok(Some(named)) = named(&self.parent, &self.name)
+                && matches(&self.metadata, &named)
+            {
+                unsafe {
+                    libc::unlinkat(
+                        self.parent.as_raw_fd(),
+                        self.name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+mod platform {
+    use super::*;
+    use std::io::Read;
+
+    fn strip_verbatim(path: PathBuf) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path
+        }
+    }
+
+    struct CopyEntry {
+        leaf: String,
+        complete: Option<([u8; 32], u64)>,
+    }
+
+    pub(in super::super) struct Scratch {
+        path: PathBuf,
+        copies: Vec<CopyEntry>,
+    }
+
+    impl Scratch {
+        pub(super) fn new(input_parent: &Path) -> Result<Self> {
+            let parent_path = strip_verbatim(
+                fs::canonicalize(input_parent).context("locate catalog scratch parent")?,
+            );
+            ensure!(parent_path.is_dir(), "catalog scratch parent is not a directory");
+            for _ in 0..32 {
+                let leaf = format!(
+                    "catalog-sqlite-{}-{}",
+                    std::process::id(),
+                    SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                );
+                let path = parent_path.join(&leaf);
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            path,
+                            copies: Vec::new(),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(error).context("create private catalog scratch directory");
+                    }
+                }
+            }
+            bail!("cannot allocate catalog scratch directory")
+        }
+
+        pub(in super::super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(in super::super) fn check(&self, control: Option<&ReadControl>) -> Result<()> {
+            check_control(control)?;
+            ensure!(self.path.is_dir(), "catalog scratch directory disappeared");
+            for copy in &self.copies {
+                if let Some((_, bytes)) = copy.complete {
+                    let meta = fs::metadata(self.path.join(&copy.leaf))
+                        .context("catalog scratch file disappeared")?;
+                    ensure!(
+                        meta.is_file() && meta.len() == bytes,
+                        "catalog scratch file size changed"
+                    );
+                }
+            }
+            check_control(control)
+        }
+
+        pub(super) fn final_check(&self, control: Option<&ReadControl>) -> Result<()> {
+            self.check(control)?;
+            for copy in &self.copies {
+                if let Some((expected, bytes)) = copy.complete {
+                    let mut file = File::open(self.path.join(&copy.leaf))
+                        .context("reopen catalog scratch file")?;
+                    let mut digest = Sha256::new();
+                    let mut buf = [0u8; 65_536];
+                    let mut total = 0u64;
+                    loop {
+                        check_control(control)?;
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        digest.update(&buf[..n]);
+                        total += n as u64;
+                    }
+                    ensure!(
+                        total == bytes && <[u8; 32]>::from(digest.finalize()) == expected,
+                        "catalog scratch bytes changed"
+                    );
+                }
+            }
+            self.check(control)
+        }
+
+        pub(in super::super) fn copy(
+            &mut self,
+            source: &Path,
+            leaf: &str,
+            limit: u64,
+            control: Option<&ReadControl>,
+        ) -> Result<([u8; 32], u64)> {
+            ensure!([DB, WAL].contains(&leaf), "catalog scratch input leaf differs");
+            self.check(control)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(self.path.join(leaf))
+                .context("create catalog scratch copy")?;
+            let result = copy_source_checked(source, &mut file, limit, control)?;
+            file.sync_all()?;
+            drop(file);
+            self.copies.push(CopyEntry {
+                leaf: leaf.to_owned(),
+                complete: Some(result),
+            });
+            self.check(control)?;
+            Ok(result)
+        }
+
+        pub(in super::super) fn prepare_sql(
+            &mut self,
+            wal_bytes: Option<u64>,
+            control: Option<&ReadControl>,
+        ) -> Result<()> {
+            let mut file = File::open(self.path.join(DB))?;
+            let mut header = [0u8; 100];
+            file.read_exact(&mut header)?;
+            drop(file);
+            if wal_bytes.is_some() || header[19] == 2 {
+                let raw = u16::from_be_bytes([header[16], header[17]]);
+                let page = if raw == 1 { 65_536 } else { u64::from(raw) };
+                ensure!(
+                    (512..=65_536).contains(&page) && page.is_power_of_two(),
+                    "catalog scratch SHM page size invalid"
+                );
+            }
+            if wal_bytes.is_some() {
+                if let Some(journal) = self.copies.get_mut(1) {
+                    journal.complete = None;
+                }
+            }
+            self.check(control)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for name in [SHM, WAL, DB] {
+                let _ = fs::remove_file(self.path.join(name));
+            }
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+pub(super) use platform::Scratch;
+
+#[cfg(all(test, unix))]
 mod tests;

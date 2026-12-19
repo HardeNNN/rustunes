@@ -4,7 +4,7 @@ use super::{Engine, Event};
 use crate::{engine::execution::device, engine::state::current, engine::state::snapshot};
 use anyhow::{Context, Result, ensure};
 use music_protocol::catalogue::identity;
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub struct VerificationRequest<'a> {
     pub snapshot: &'a Path,
@@ -31,9 +31,7 @@ pub(super) async fn run(
     )?;
     let journal =
         crate::engine::state::journal::Journal::open_read_only(request.journal, &identity)?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(request.trace)
+    crate::platform::create_private_dir(request.trace)
         .context("verification trace directory must be new")?;
     let control = engine.control(request.seconds);
     engine.emit(Event::VerificationStarting)?;

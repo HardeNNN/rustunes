@@ -1002,12 +1002,11 @@ fn ensure_selected_device(
 }
 fn write_selection_output(path: &Path, bytes: &[u8]) -> Result<()> {
     private_write(path, bytes)?;
-    std::fs::File::open(
+    crate::platform::sync_dir(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+    )?;
     Ok(())
 }
 #[cfg(test)]
@@ -1149,7 +1148,6 @@ mod tests {
     struct SourceFixture(std::path::PathBuf);
     impl SourceFixture {
         fn new() -> Self {
-            use std::os::unix::fs::DirBuilderExt;
             let path = std::env::temp_dir().join(format!(
                 "delete-prune-recheck-{}-{}",
                 std::process::id(),
@@ -1158,10 +1156,7 @@ mod tests {
                     .unwrap()
                     .as_nanos()
             ));
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
+            crate::platform::create_private_dir(&path).unwrap();
             std::fs::write(
                 path.join("valid.m4a"),
                 include_bytes!(concat!(
@@ -1195,11 +1190,13 @@ mod tests {
     }
     #[test]
     fn selection_output_supports_bare_filename_and_ordinary_parent_without_overwrite() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         const CHILD: &str = "RUSTUNES_SELECTION_OUTPUT_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             write_selection_output(Path::new("proposal.json"), b"private proposal").unwrap();
             assert_eq!(std::fs::read("proposal.json").unwrap(), b"private proposal");
+            #[cfg(unix)]
             assert_eq!(
                 std::fs::metadata("proposal.json")
                     .unwrap()
@@ -1214,6 +1211,7 @@ mod tests {
         }
         let fixture = SourceFixture::new();
         // Isolate cwd in a child process so other tests cannot observe changes.
+        #[cfg(unix)]
         std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact",concat!(module_path!(), "::selection_output_supports_bare_filename_and_ordinary_parent_without_overwrite").split_once("::").unwrap().1,"--nocapture"])
@@ -1225,6 +1223,7 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"));
         write_selection_output(&fixture.0.join("absolute.json"), b"also private").unwrap();
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(fixture.0.join("absolute.json"))
                 .unwrap()

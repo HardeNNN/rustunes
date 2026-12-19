@@ -74,9 +74,7 @@ const UNFINISHED: [(&str, &str, &str); 5] = [
 /// Open a private copy of the journal in `directory`, made in `scratch`, a
 /// new directory. The original is only read.
 fn private_copy(directory: &Path, scratch: &Path) -> Result<Connection> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(scratch)
+    crate::platform::create_private_dir(scratch)
         .context("creating the private copy of the journal")?;
     // An interrupted write leaves a rollback journal beside the database;
     // opening the copy rolls it back there, never in the original.
@@ -96,11 +94,7 @@ fn private_copy(directory: &Path, scratch: &Path) -> Result<Connection> {
             "{} is not a file",
             from.display()
         );
-        let mut copy = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(scratch.join(name))?;
+        let mut copy = crate::platform::open_private_new(&scratch.join(name))?;
         std::io::copy(&mut source, &mut copy)?;
         copy.sync_all()?;
     }
@@ -282,7 +276,7 @@ fn batch_sources(c: &Connection, unreadable: &mut Vec<String>) -> Result<BTreeMa
                 else {
                     continue;
                 };
-                if source.starts_with('/') {
+                if Path::new(source).is_absolute() {
                     named.insert(track.to_owned(), PathBuf::from(source));
                 }
             }

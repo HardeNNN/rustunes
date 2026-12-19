@@ -10,10 +10,6 @@
 use std::{
     fs,
     io::{self, Read},
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        process::CommandExt,
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -61,8 +57,16 @@ pub(crate) fn require_ffmpeg() -> Result<Ffmpeg> {
     const HINT: &str = "--flac-to-alac needs FFmpeg with its ALAC encoder and its FLAC and ALAC decoders; install ffmpeg (on Fedora: dnf install ffmpeg-free) and run again";
     let found = std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|directory| {
-            fs::metadata(directory.join("ffmpeg"))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(directory.join("ffmpeg"))
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(windows)]
+            {
+                fs::metadata(directory.join("ffmpeg.exe")).is_ok_and(|m| m.is_file())
+            }
         })
     });
     ensure!(found, "FFmpeg is not on PATH; {HINT}");
@@ -152,9 +156,7 @@ impl Directory {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let path = base.join(format!("{PREFIX}{}-{nanos}", std::process::id()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        crate::platform::create_private_dir(&path)
             .with_context(|| format!("creating {}", path.display()))?;
         Ok(Self { path })
     }
@@ -185,12 +187,44 @@ impl Directory {
 // statvfs's fields are narrower on some targets.
 #[allow(clippy::useless_conversion)]
 pub(crate) fn available(path: &Path) -> Result<u64> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a NUL-terminated string and `stat` a valid buffer.
-    let status = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
-    ensure!(status == 0, "{}", io::Error::last_os_error());
-    Ok(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+    #[cfg(unix)]
+    {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is a NUL-terminated string and `stat` a valid buffer.
+        let status = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+        ensure!(status == 0, "{}", io::Error::last_os_error());
+        Ok(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(ok != 0, "{}", io::Error::last_os_error());
+        Ok(free)
+    }
 }
 
 /// What `add_all` needs to send FLACs as ALAC: FFmpeg and this run's
@@ -263,10 +297,13 @@ fn sweep_in(base: &Path, keep: &[PathBuf]) -> Result<()> {
         let Some(name) = name.to_str() else { continue };
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
+        #[cfg(unix)]
         let own = {
             use std::os::unix::fs::MetadataExt;
             metadata.uid() == unsafe { libc::geteuid() }
         };
+        #[cfg(not(unix))]
+        let own = true;
         if !name.starts_with(PREFIX) || !metadata.is_dir() || !own {
             continue;
         }
@@ -291,7 +328,7 @@ fn process(name: &str) -> Option<u32> {
 }
 
 fn running(process: u32) -> bool {
-    Path::new(&format!("/proc/{process}")).exists()
+    crate::platform::process_alive(process)
 }
 
 /// Whether the conversion directory `name` belongs to another process that
@@ -332,7 +369,7 @@ pub(crate) fn convert_into(
 ) -> Result<Converted> {
     let source = prepared.source();
     convertible(source)?;
-    let flac = fs::canonicalize(flac)?;
+    let flac = crate::platform::canonicalize(flac)?;
     let before = fs::symlink_metadata(&flac)?;
     let identity = prepared.identity();
     let name: String = identity.full_file_sha256[..8]
@@ -703,22 +740,26 @@ fn run(
     output: Option<&mut (u64, Sha256)>,
     abandoned: &dyn Fn() -> bool,
 ) -> Result<()> {
-    // FFmpeg dies with this thread, which waits for it, so it never outlives
-    // a killed run.
-    let parent = std::process::id();
-    // SAFETY: the closure runs between fork and exec and makes only
-    // async-signal-safe system calls, allocating nothing.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // The run died before the request took hold.
-            if libc::getppid() as u32 != parent {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // FFmpeg dies with this thread, which waits for it, so it never outlives
+        // a killed run.
+        let parent = std::process::id();
+        // SAFETY: the closure runs between fork and exec and makes only
+        // async-signal-safe system calls, allocating nothing.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The run died before the request took hold.
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command
         .env_remove("FFREPORT")

@@ -68,12 +68,10 @@ pub(crate) fn plan(
     catalog: &music_protocol::catalogue::sqlite::Catalog,
     requests: &[EditRequest],
 ) -> Result<Planned> {
-    let mut random = std::fs::File::open("/dev/urandom")?;
     let mut fresh = || {
         let mut bytes = [0; 8];
         // A read failure yields 0, which the planner never uses as an id.
-        random
-            .read_exact(&mut bytes)
+        crate::platform::fill_random(&mut bytes)
             .map(|()| u64::from_le_bytes(bytes) & (i64::MAX as u64))
             .unwrap_or(0)
     };
@@ -718,12 +716,10 @@ pub(crate) fn schedule_saved(
 }
 
 fn fresh_ids() -> Result<impl FnMut() -> u64> {
-    let mut random = std::fs::File::open("/dev/urandom")?;
     Ok(move || {
         let mut bytes = [0; 8];
         // A read failure yields 0, which the planner never uses as an id.
-        random
-            .read_exact(&mut bytes)
+        crate::platform::fill_random(&mut bytes)
             .map(|()| u64::from_le_bytes(bytes) & (i64::MAX as u64))
             .unwrap_or(0)
     })

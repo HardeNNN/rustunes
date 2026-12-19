@@ -3,13 +3,20 @@ use super::{
     Budget, Capture, LoadedInput, OwnedCapture, Snapshot, SqlHashes, analyze_copies, load_input,
     recheck_accepted_source,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use anyhow::bail;
+#[cfg(unix)]
 use std::{
     collections::BTreeSet,
     ffi::{CString, OsStr},
-    fs::{self, File, Metadata},
-    io::Write,
+    fs::Metadata,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -17,7 +24,7 @@ use std::{
             fs::{FileExt, MetadataExt},
         },
     },
-    path::{Component, Path, PathBuf},
+    path::Component,
 };
 
 const DB: &str = "database.sqlite";
@@ -46,13 +53,7 @@ impl Materialized<'_> {
     /// caller.
     pub fn ensure_disjoint_output(&self, proposed: &Path) -> Result<()> {
         self.recheck()?;
-        let mut protected = PathBuf::from("/");
-        for ancestor in &self.output.root.ancestors {
-            if let Some(name) = &ancestor.name {
-                protected.push(OsStr::from_bytes(name.to_bytes()));
-            }
-        }
-        protected.push(OsStr::from_bytes(self.output.root.name.to_bytes()));
+        let protected = self.output.protected_root();
         ensure!(
             !proposed.starts_with(&protected) && !protected.starts_with(proposed),
             "proposed path overlaps creation-held SQL output"
@@ -196,7 +197,11 @@ fn final_accepted_check(
     combine(combine(accepted, copies), control)
 }
 
-fn component(value: &OsStr) -> Result<CString> {
+#[cfg(unix)]
+mod platform {
+    use super::*;
+
+    fn component(value: &OsStr) -> Result<CString> {
     ensure!(
         !value.is_empty() && value != "." && value != ".." && !value.as_bytes().contains(&b'/'),
         "invalid SQL custody component"
@@ -798,25 +803,164 @@ impl CreatedOutput {
         self.finished = true;
         self.check_closed(budget)
     }
-    fn check_closed(&self, budget: &Budget) -> Result<()> {
-        ensure!(self.finished, "SQL custody analysis did not close");
-        self.root.check(budget)?;
-        self.database.check(&self.root, budget, true)?;
-        if let Some(wal) = &self.wal {
-            wal.check(&self.root, budget, true)?;
+        pub(super) fn protected_root(&self) -> PathBuf {
+            let mut protected = PathBuf::from("/");
+            for ancestor in &self.root.ancestors {
+                if let Some(name) = &ancestor.name {
+                    protected.push(OsStr::from_bytes(name.to_bytes()));
+                }
+            }
+            protected.push(OsStr::from_bytes(self.root.name.to_bytes()));
+            protected
         }
-        if let Some(shm) = &self.shm {
-            ensure!(
-                !shm.check(&self.root, budget, true)?,
-                "SQL SHM survived final closure"
-            );
+        pub(super) fn check_closed(&self, budget: &Budget) -> Result<()> {
+            ensure!(self.finished, "SQL custody analysis did not close");
+            self.root.check(budget)?;
+            self.database.check(&self.root, budget, true)?;
+            if let Some(wal) = &self.wal {
+                wal.check(&self.root, budget, true)?;
+            }
+            if let Some(shm) = &self.shm {
+                ensure!(
+                    !shm.check(&self.root, budget, true)?,
+                    "SQL SHM survived final closure"
+                );
+            }
+            self.shape(budget, false)?;
+            budget.check()
         }
-        self.shape(budget, false)?;
-        budget.check()
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+mod platform {
+    use super::*;
+    use std::io::Read;
+
+    fn hash_file_budget(path: &Path, expected_len: u64, budget: &Budget) -> Result<[u8; 32]> {
+        let mut file = File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65_536];
+        let mut total = 0u64;
+        loop {
+            budget.check()?;
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            total += n as u64;
+        }
+        ensure!(total == expected_len, "held SQL file length changed");
+        budget.check()?;
+        Ok(hash.finalize().into())
+    }
+
+    fn write_exclusive(path: &Path, bytes: &[u8], budget: &Budget) -> Result<[u8; 32]> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .context("creating exclusive SQL leaf")?;
+        for chunk in bytes.chunks(65_536) {
+            budget.check()?;
+            file.write_all(chunk)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        budget.check()?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(in super::super) struct CreatedOutput {
+        root_path: PathBuf,
+        db_hash: [u8; 32],
+        db_len: u64,
+        wal: Option<([u8; 32], u64)>,
+        finished: bool,
+    }
+
+    impl CreatedOutput {
+        pub(super) fn create(
+            out: &Path,
+            input: Capture<'_>,
+            db: &[u8],
+            wal: Option<&[u8]>,
+            budget: &Budget,
+        ) -> Result<Self> {
+            budget.check()?;
+            ensure!(out.is_absolute(), "SQL custody requires absolute output path");
+            for source in std::iter::once(input.database).chain(input.wal.map(|(p, _)| p)) {
+                ensure!(
+                    !source.starts_with(out) && out != source,
+                    "SQL custody output overlaps source"
+                );
+            }
+            fs::create_dir(out).context("creating SQL custody root")?;
+            let db_hash = write_exclusive(&out.join(DB), db, budget)?;
+            let wal_entry = wal
+                .map(|bytes| Ok::<_, anyhow::Error>((write_exclusive(&out.join(WAL), bytes, budget)?, bytes.len() as u64)))
+                .transpose()?;
+            let result = Self {
+                root_path: out.to_path_buf(),
+                db_hash,
+                db_len: db.len() as u64,
+                wal: wal_entry,
+                finished: false,
+            };
+            result.check_live(budget)?;
+            Ok(result)
+        }
+
+        pub(super) fn protected_root(&self) -> PathBuf {
+            self.root_path.clone()
+        }
+
+        pub(in super::super) fn check_live(&self, budget: &Budget) -> Result<()> {
+            ensure!(!self.finished, "SQL custody live check after closure");
+            budget.check()?;
+            ensure!(self.root_path.is_dir(), "SQL custody root disappeared");
+            let db_meta = fs::metadata(self.root_path.join(DB))?;
+            ensure!(db_meta.is_file() && db_meta.len() == self.db_len, "SQL database leaf changed");
+            if let Some((_, wal_len)) = self.wal {
+                let wal_meta = fs::metadata(self.root_path.join(WAL))?;
+                ensure!(wal_meta.is_file() && wal_meta.len() == wal_len, "SQL WAL leaf changed");
+            }
+            budget.check()
+        }
+
+        pub(super) fn finish_sql(&mut self, budget: &Budget) -> Result<()> {
+            budget.check()?;
+            let shm_path = self.root_path.join(SHM);
+            if shm_path.exists() {
+                fs::remove_file(&shm_path).context("removing owned SQL SHM")?;
+            }
+            self.finished = true;
+            self.check_closed(budget)
+        }
+
+        pub(super) fn check_closed(&self, budget: &Budget) -> Result<()> {
+            ensure!(self.finished, "SQL custody analysis did not close");
+            budget.check()?;
+            ensure!(
+                hash_file_budget(&self.root_path.join(DB), self.db_len, budget)? == self.db_hash,
+                "held SQL database leaf SHA differs"
+            );
+            if let Some((wal_hash, wal_len)) = self.wal {
+                ensure!(
+                    hash_file_budget(&self.root_path.join(WAL), wal_len, budget)? == wal_hash,
+                    "held SQL WAL leaf SHA differs"
+                );
+            }
+            ensure!(!self.root_path.join(SHM).exists(), "SQL SHM survived final closure");
+            budget.check()
+        }
+    }
+}
+
+pub(super) use platform::CreatedOutput;
+
+#[cfg(all(test, unix))]
 fn with_checkpoints<R>(
     input: Capture<'_>,
     out: &Path,
@@ -827,7 +971,7 @@ fn with_checkpoints<R>(
 ) -> Result<R> {
     run(input, out, budget, created, live, visitor)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 mod owned;

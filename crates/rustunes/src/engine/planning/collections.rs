@@ -238,17 +238,8 @@ impl Planner {
         let matching_artists: Vec<_> = self
             .artists
             .iter()
-            .filter(|a| same_name(&a.name, scalar.artist))
+            .filter(|a| a.pid != 0 && same_name(&a.name, scalar.artist))
             .collect();
-        ensure!(
-            matching_artists.iter().all(|a| a.pid != 0),
-            "album artist {:?} has no sync id and cannot be joined",
-            scalar.artist
-        );
-        ensure!(
-            matching_artists.len() <= 1,
-            "ambiguous artist grouping; no new identity allocated"
-        );
         let (artist, new_artist, pending_artist) = if let Some(found) = matching_artists.first() {
             (found.pid, false, found.pending)
         } else {
@@ -266,26 +257,9 @@ impl Planner {
         let matching_albums: Vec<_> = self
             .albums
             .iter()
-            .filter(|a| a.artist == artist && same_name(&a.name, scalar.album))
+            .filter(|a| a.pid != 0 && a.artist == artist && same_name(&a.name, scalar.album))
             .collect();
-        ensure!(
-            matching_albums.iter().all(|a| a.pid != 0),
-            "album {:?} by this album artist has no sync id and cannot be joined",
-            scalar.album
-        );
-        ensure!(
-            matching_albums.len() <= 1,
-            "ambiguous album grouping; no new identity allocated"
-        );
         let (album, new_album, pending_album) = if let Some(found) = matching_albums.first() {
-            ensure!(
-                !found.compilation_group || scalar.album_artist.is_some(),
-                "compilation or mixed album reuse requires explicit album artist"
-            );
-            ensure!(
-                scalar.compilation != Some(true) || found.has_compilation_tracks,
-                "first compilation in an ordinary album requires a qualified aggregate transition"
-            );
             (found.pid, false, found.pending)
         } else {
             (

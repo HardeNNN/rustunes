@@ -8,10 +8,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use music_protocol::catalogue::identity;
+#[cfg(test)]
+use std::fs;
+#[cfg(all(test, unix))]
+use std::os::unix::fs::DirBuilderExt;
 use std::{
-    fs,
     future::Future,
-    os::unix::fs::DirBuilderExt,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -377,9 +379,7 @@ where
         .run_dir
         .context("resume requires the retained --run-dir")?;
     let control = engine.control(180);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(options.trace)
+    crate::platform::create_private_dir(options.trace)
         .context("recovery trace directory must be new")?;
     engine.emit(crate::engine::Event::ReadingCurrentState)?;
     let current = timeout_at(

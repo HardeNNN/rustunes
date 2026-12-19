@@ -10,9 +10,8 @@
 //! to the phone, which pruning keeps whole: init's messages point to it.
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -42,10 +41,9 @@ impl InitRecord {
     /// New random values: every one nonzero, the identity's XOR nonzero, the
     /// two PIDs distinct.
     pub fn mint() -> Result<Self> {
-        let mut random = File::open("/dev/urandom")?;
         loop {
             let mut bytes = [0; 32];
-            random.read_exact(&mut bytes)?;
+            crate::platform::fill_random(&mut bytes)?;
             let value = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
             let record = Self {
                 catalog_id: value(0),
@@ -172,7 +170,7 @@ pub(crate) fn save_staged(
         write_new(&temporary, bytes)?;
         fs::rename(&temporary, directory.join(name))?;
     }
-    File::open(&directory)?.sync_all()?;
+    crate::platform::sync_dir(&directory)?;
     Ok(())
 }
 
@@ -190,7 +188,7 @@ pub(crate) fn save_run(state: &Path, device: &[u8; 32], run: &Path) -> Result<()
     let _ = fs::remove_file(&temporary);
     write_new(&temporary, name.as_bytes())?;
     fs::rename(&temporary, directory.join(RUN))?;
-    File::open(&directory)?.sync_all()?;
+    crate::platform::sync_dir(&directory)?;
     Ok(())
 }
 
@@ -225,15 +223,12 @@ pub(crate) fn staged(state: &Path, device: &[u8; 32]) -> Result<Option<(Vec<u8>,
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut file = crate::platform::open_private_new(path)
         .with_context(|| format!("creating {}", path.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    File::open(path.parent().context("record path has no parent")?)?.sync_all()?;
+    drop(file);
+    crate::platform::sync_dir(path.parent().context("record path has no parent")?)?;
     Ok(())
 }
 
@@ -244,9 +239,7 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        metadata.is_file()
-            && metadata.len() <= MAX_BYTES
-            && metadata.permissions().mode() & 0o077 == 0,
+        crate::platform::is_private_file(&metadata) && metadata.len() <= MAX_BYTES,
         "{} must be a private regular file",
         path.display()
     );

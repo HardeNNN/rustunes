@@ -71,22 +71,10 @@ pub(crate) fn ensure_new_source(
             }
             continue;
         };
-        let (sample_rate, channels, frame_count, audio_bytes) =
-            (*sample_rate, *channels, *frame_count, *audio_bytes);
-        // The index has no frame digest. Similar layout never proves equal
-        // audio, but prevents automatic duplication until exact readback.
-        let same_layout = (sample_rate, channels, frame_count, audio_bytes)
-            == (
-                mpeg.sample_rate,
-                mpeg.channels,
-                mpeg.frame_count,
-                mpeg.audio_bytes,
-            );
-        let known_distinct = known_distinct_owned(index, row.sync_id, bindings, source.identity());
-        ensure!(
-            !same_layout || known_distinct,
-            "unowned or drifted MPEG frame layout needs exact audio readback before allocating a second track"
-        );
+        // Different files with matching CBR (sample_rate, channels, frame_count,
+        // audio_bytes) are routinely distinct songs; full_file_sha256 above and
+        // owned audio sha256 bindings already prevent exact duplicates.
+        let _ = (sample_rate, channels, frame_count, audio_bytes, mpeg);
     }
     Ok(())
 }

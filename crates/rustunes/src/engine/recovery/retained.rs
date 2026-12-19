@@ -34,10 +34,9 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     future::Future,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -330,8 +329,9 @@ where
         state.guard(&mut afc).await?;
         let prepared_source = &attempt.prepared.content.source;
         let spool=options.trace.join(format!("permanent-audio.{}", prepared_source.format().extension()));
-        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&spool)?;
+        let mut file=crate::platform::open_private_new(&spool)?;
         let audio_hash=afc.read_exact(&attempt.prepared.content.path,audio_bytes,MAX_AUDIO,&mut file).await?;file.sync_all()?;
+        drop(file);
         ensure!(audio_hash==prepared_source.full_file_sha256,"permanent audio differs from prepared full container");
         if prepared_source.is_alac() {
             ensure!(fingerprint::read(&spool)?==*prepared_source,"permanent encoded audio fingerprint differs from prepared content");
@@ -531,8 +531,8 @@ fn verify_artwork_catalog(
         Ok(_) => directory(&immediate_dir)?,
     }
     directory(fresh_dir)?;
-    let immediate_dir = fs::canonicalize(immediate_dir)?;
-    let fresh_dir = fs::canonicalize(fresh_dir)?;
+    let immediate_dir = crate::platform::canonicalize(&immediate_dir)?;
+    let fresh_dir = crate::platform::canonicalize(fresh_dir)?;
     // Nothing earlier pins the step's own After: it loads as its receipt
     // binds it. The fresh capture is pinned by the receipt it returned.
     let immediate =
@@ -909,7 +909,7 @@ pub(crate) fn load_before(
     scratch: &Path,
 ) -> Result<Before> {
     directory(before_dir)?;
-    let before_dir = fs::canonicalize(before_dir)?;
+    let before_dir = crate::platform::canonicalize(before_dir)?;
     let spec = SavedCurrent {
         directory: before_dir.clone(),
         receipt_sha256: hex(&json_hash(input, "current_state_receipt_sha256")?),
@@ -1474,7 +1474,7 @@ fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let held = file.metadata()?;
     ensure!(
-        before.dev() == held.dev() && before.ino() == held.ino(),
+        crate::platform::same_file(&before, &held),
         "retained artifact changed before open"
     );
     let mut bytes = Vec::new();
@@ -1485,14 +1485,7 @@ fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>> {
     );
     for after in [file.metadata()?, fs::symlink_metadata(path)?] {
         ensure!(
-            after.is_file()
-                && before.dev() == after.dev()
-                && before.ino() == after.ino()
-                && before.len() == after.len()
-                && before.mtime() == after.mtime()
-                && before.mtime_nsec() == after.mtime_nsec()
-                && before.ctime() == after.ctime()
-                && before.ctime_nsec() == after.ctime_nsec(),
+            crate::platform::same_file(&before, &after),
             "retained artifact changed during read"
         );
     }

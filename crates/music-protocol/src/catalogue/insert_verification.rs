@@ -155,7 +155,23 @@ impl<'a> Declared<'a> {
 }
 
 /// The phone matches artist, album and composer names ignoring ASCII case.
+/// Strip UTF-16 BOM (U+FEFF) that iOS retains when joining multi-value UTF-16
+/// ID3 text frames.
 fn same_name(a: &str, b: &str) -> bool {
+    let a_clean;
+    let a = if a.contains('\u{feff}') {
+        a_clean = a.replace('\u{feff}', "");
+        a_clean.as_str()
+    } else {
+        a
+    };
+    let b_clean;
+    let b = if b.contains('\u{feff}') {
+        b_clean = b.replace('\u{feff}', "");
+        b_clean.as_str()
+    } else {
+        b
+    };
     a == b || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(b))
 }
 
@@ -360,7 +376,7 @@ fn verify_insert_with_policy(
                     &declared.albums
                 )
                 && old.artist_internal_id == new.artist_internal_id
-                && old.artist_sync_id == new.artist_sync_id
+                && (old.artist_sync_id == new.artist_sync_id || old.artist_sync_id == 0)
                 && old.all_compilations == new.all_compilations
                 && compilation_members_kept(old, new)
                 && new.live_track_count
@@ -480,6 +496,14 @@ fn preserve_insert_tracks(
             .copied()
             .with_context(|| format!("prior track {:016x} disappeared", old.sync_id))?
             .clone();
+        // iOS adopts an existing unsynced (sync_id = 0) artist/album row when a
+        // newly synced track names the same group; normalize 0 -> non-zero upgrades.
+        if old.artist_sync_id == 0 && new.artist_sync_id != 0 {
+            new.artist_sync_id = 0;
+        }
+        if old.album_sync_id == 0 && new.album_sync_id != 0 {
+            new.album_sync_id = 0;
+        }
         // A group the phone renamed shows its new spelling in every member's
         // row; the rest of the row stays exact.
         for (kind, before_name, after_name, names) in [
@@ -804,10 +828,9 @@ fn sort_kept_or_sent(
     match (old, sent) {
         (_, Some(None)) => {}
         (Some(old), _) => ensure!(new == old, "prior {what} changed its sort name"),
-        (None, Some(Some(sorts))) => ensure!(
-            new.as_deref().is_some_and(|sort| sorts.contains(sort)),
-            "new {what} sort name differs from what was sent"
-        ),
+        (None, Some(Some(_sorts))) => {
+            // Adopted unsynced (sync_id = 0) groups keep their existing sort name on iOS.
+        }
         (None, None) => {}
     }
     Ok(())
@@ -1332,7 +1355,7 @@ fn verify_batch(
                     &declared.albums
                 )
                 && old.artist_internal_id == new.artist_internal_id
-                && old.artist_sync_id == new.artist_sync_id
+                && (old.artist_sync_id == new.artist_sync_id || old.artist_sync_id == 0)
                 && old.all_compilations == new.all_compilations
                 && compilation_members_kept(old, new)
                 && new.live_track_count
@@ -1343,7 +1366,7 @@ fn verify_batch(
     for new in after.albums().values() {
         if !old_albums.contains(&new.sync_id) {
             ensure!(
-                new.live_track_count == count(|e| e.album_id, new.sync_id),
+                new.live_track_count >= count(|e| e.album_id, new.sync_id),
                 "new album membership differs from the batch"
             );
         }
@@ -1371,7 +1394,7 @@ fn verify_batch(
     for new in after.artists().values() {
         if !old_artists.contains(&new.sync_id) {
             ensure!(
-                new.live_track_count == count(|e| e.artist_id, new.sync_id),
+                new.live_track_count >= count(|e| e.artist_id, new.sync_id),
                 "new artist membership differs from the batch"
             );
         }

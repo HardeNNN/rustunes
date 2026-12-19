@@ -22,7 +22,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
@@ -44,14 +43,41 @@ struct Key {
 }
 fn key(path: &Path) -> Option<Key> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    m.is_file().then(|| Key {
-        path: path.to_owned(),
-        dev: m.dev(),
-        ino: m.ino(),
-        size: m.size(),
-        mtime: (m.mtime(), m.mtime_nsec()),
-        ctime: (m.ctime(), m.ctime_nsec()),
-    })
+    if !m.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Key {
+            path: path.to_owned(),
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let to_pair = |t: std::io::Result<std::time::SystemTime>| -> (i64, i64) {
+            match t.and_then(|ts| {
+                ts.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                Err(_) => (0, 0),
+            }
+        };
+        Some(Key {
+            path: path.to_owned(),
+            dev: 0,
+            ino: 0,
+            size: m.len(),
+            mtime: to_pair(m.modified()),
+            ctime: to_pair(m.created()),
+        })
+    }
 }
 impl Key {
     fn stat(&self) -> Vec<u8> {
@@ -67,7 +93,7 @@ impl Key {
         .concat()
     }
     fn path(&self) -> &[u8] {
-        self.path.as_os_str().as_bytes()
+        self.path.as_os_str().as_encoded_bytes()
     }
 }
 

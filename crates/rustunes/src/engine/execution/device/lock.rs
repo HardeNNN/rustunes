@@ -10,10 +10,11 @@ use crate::engine::state::{current::hex, journal::device_binding, layout};
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -43,17 +44,16 @@ fn path(directory: &Path, udid: &str) -> Result<PathBuf> {
 /// Lock the private file at `path`, created if missing, and record this
 /// process in it; or refuse, naming the process that holds it.
 fn locked(path: &Path) -> Result<File> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
         .open(path)
         .with_context(|| format!("opening the phone's lock {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+        crate::platform::is_private_file(&metadata),
         "a phone's lock must be a private regular file (mode 0600): {}",
         path.display()
     );

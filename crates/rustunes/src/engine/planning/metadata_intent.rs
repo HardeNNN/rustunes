@@ -251,13 +251,12 @@ pub(in crate::engine) fn run(
     if let Some(output) = request.output {
         engine.check()?;
         private_write(output, &serialized)?;
-        File::open(
+        crate::platform::sync_dir(
             output
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        )?;
         engine.emit(Event::PlanSaved(output))?;
     }
     engine.check()?;

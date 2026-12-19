@@ -1,8 +1,5 @@
 //! End-to-end additive synchronization using the same saved-plan/apply boundary.
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
@@ -345,7 +342,7 @@ pub(crate) async fn run_with(
         &run.join("run.json"),
         &serde_json::to_vec_pretty(&descriptor)?,
     )?;
-    File::open(&run)?.sync_all()?;
+    crate::platform::sync_dir(&run)?;
     if remove_first {
         let removed = Box::pin(remove_alone(&options, &saved, &journal, &run, engine)).await?;
         return Err(RemovedFirst(removed).into());
@@ -691,7 +688,7 @@ pub(crate) async fn run_with(
         &run.join("complete.json"),
         &serde_json::to_vec_pretty(&completion)?,
     )?;
-    File::open(&run)?.sync_all()?;
+    crate::platform::sync_dir(&run)?;
     let mut result = SyncResult::new(
         SyncOutcome::Completed,
         &run,

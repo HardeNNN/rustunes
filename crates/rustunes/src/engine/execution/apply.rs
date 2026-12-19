@@ -3,8 +3,7 @@
 //! Each accepted poststate becomes the next step's prestate. No deletion API is
 //! reachable here, and interrupted Started attempts are never retried.
 use std::{
-    fs::{self, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs,
     path::Path,
     sync::Arc,
     time::SystemTime,
@@ -72,20 +71,19 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<ApplyRe
         .iter()
         .filter(|r| matches!(r.decision, Decision::Update { .. }))
         .count();
-    fs::DirBuilder::new().mode(0o700).create(options.trace)?;
-    let canonical_trace = fs::canonicalize(options.trace)?;
+    crate::platform::create_private_dir(options.trace)?;
+    let canonical_trace = crate::platform::canonicalize(options.trace)?;
     let options = Options {
         trace: &canonical_trace,
         ..options
     };
-    File::open(
+    crate::platform::sync_dir(
         options
             .trace
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+    )?;
     let current_directory = options.trace.join("before");
     let current = current::capture_controlled(
         &current_directory,
@@ -119,7 +117,7 @@ pub(crate) async fn run(options: Options<'_>, engine: &Engine) -> Result<ApplyRe
             &options.trace.join("preflight.json"),
             &serde_json::to_vec_pretty(&receipt)?,
         )?;
-        File::open(options.trace)?.sync_all()?;
+        crate::platform::sync_dir(options.trace)?;
         let result = if metadata_updates > 0 {
             ApplyResult::PreflightSourceChanges {
                 additions,
@@ -241,7 +239,7 @@ async fn apply_step(
         music_protocol::media::fingerprint::read(&source_path)? == source.fingerprint,
         "source changed after saved-plan validation"
     );
-    fs::DirBuilder::new().mode(0o700).create(&step)?;
+    crate::platform::create_private_dir(&step)?;
     let candidates = CandidateIds {
         track: track_id,
         album: Some(album_id),
@@ -360,7 +358,7 @@ async fn apply_step(
         "music_played_during_run":taken != Window::SameRun});
     let bytes = serde_json::to_vec_pretty(&receipt)?;
     private_write(&step.join("verified.json"), &bytes)?;
-    File::open(&step)?.sync_all()?;
+    crate::platform::sync_dir(&step)?;
     journal.complete(
         pending.permit,
         CompletionEvidence {
@@ -398,13 +396,20 @@ fn retain_alac_source(
     control: &Control,
 ) -> Result<()> {
     control.check()?;
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(step)?;
-    let held_directory = directory.metadata()?;
+    #[cfg(unix)]
+    let (_directory, held_directory) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(step)?;
+        let meta = directory.metadata()?;
+        (directory, meta)
+    };
+    #[cfg(not(unix))]
+    let held_directory = fs::symlink_metadata(step)?;
     ensure!(
-        held_directory.permissions().mode() & 0o777 == 0o700,
+        crate::platform::is_private_dir(&held_directory),
         "ALAC retention step is not private"
     );
     let retained = step.join("retained-source.m4a");
@@ -422,20 +427,12 @@ fn retain_alac_source(
     );
     control.check()?;
     bound.check()?;
-    finish_alac_retention(
-        step,
-        &directory,
-        &held_directory,
-        &bound,
-        &retained_bound,
-        control,
-    )
+    finish_alac_retention(step, &held_directory, &bound, &retained_bound, control)
 }
 
 // Finalize the same retention operation after the typed fingerprint read.
 fn finish_alac_retention(
     step: &Path,
-    directory: &File,
     held_directory: &fs::Metadata,
     bound: &native_insert::BoundSource,
     retained_bound: &native_insert::BoundSource,
@@ -443,20 +440,25 @@ fn finish_alac_retention(
 ) -> Result<()> {
     let retained = step.join("retained-source.m4a");
     let retained_metadata = fs::symlink_metadata(&retained)?;
-    ensure!(
+    #[cfg(unix)]
+    let private_unaliased = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         retained_metadata.is_file()
             && retained_metadata.nlink() == 1
-            && retained_metadata.permissions().mode() & 0o777 == 0o600,
+            && retained_metadata.permissions().mode() & 0o777 == 0o600
+    };
+    #[cfg(not(unix))]
+    let private_unaliased = retained_metadata.is_file();
+    ensure!(
+        private_unaliased,
         "retained ALAC original is not a private unaliased file"
     );
     let current_directory = fs::symlink_metadata(step)?;
     ensure!(
-        current_directory.is_dir()
-            && current_directory.dev() == held_directory.dev()
-            && current_directory.ino() == held_directory.ino(),
+        current_directory.is_dir() && crate::platform::same_dir(&current_directory, held_directory),
         "ALAC retention step changed"
     );
-    directory.sync_all()?;
+    crate::platform::sync_dir(step)?;
     bound.check()?;
     retained_bound.check()?;
     control.check()?;
@@ -627,7 +629,7 @@ async fn ordinary_insert(
     for attempt in 1..=refresh::ATTEMPTS {
         control.check()?;
         let preflight = i.step.join(format!("preflight-{attempt:04}"));
-        fs::DirBuilder::new().mode(0o700).create(&preflight)?;
+        crate::platform::create_private_dir(&preflight)?;
         let before = preflight.join("before");
         if attempt == 1 {
             refresh::copy_before(i.current_directory, &before, current, control)?;
@@ -654,9 +656,9 @@ async fn ordinary_insert(
         i.input["current_state_receipt_sha256"] = hex(&current.receipt_sha256).into();
         let input_bytes = serde_json::to_vec_pretty(&i.input)?;
         private_write(&preflight.join("input.json"), &input_bytes)?;
-        File::open(&preflight)?.sync_all()?;
-        File::open(i.step)?.sync_all()?;
-        File::open(i.step.parent().context("insertion trace parent missing")?)?.sync_all()?;
+        crate::platform::sync_dir(&preflight)?;
+        crate::platform::sync_dir(i.step)?;
+        crate::platform::sync_dir(i.step.parent().context("insertion trace parent missing")?)?;
         i.prepared.input_receipt_sha256 = Sha256::digest(&input_bytes).into();
         let state = HeldState::new(current, i.prepared.input_receipt_sha256, ArtworkDb::NotHeld)?;
         let result = native_insert::execute_new_native_insert(
@@ -688,7 +690,7 @@ async fn ordinary_insert(
                     "deadline_renewed":false}),
                     )?,
                 )?;
-                File::open(&preflight)?.sync_all()?;
+                crate::platform::sync_dir(&preflight)?;
                 if !refresh {
                     return Err(error);
                 }

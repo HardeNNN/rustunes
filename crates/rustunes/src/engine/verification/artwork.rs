@@ -25,7 +25,6 @@ use std::{
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, Read, Seek},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
@@ -896,7 +895,7 @@ fn write_proof(trace: &Path, proof: &VerifiedTrackArtworkBytes) -> Result<()> {
         &trace.join("verified-track-artwork-bytes.json"),
         &serde_json::to_vec_pretty(proof)?,
     )?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     Ok(())
 }
 
@@ -1006,7 +1005,7 @@ where
         &trace.join("verified-album-original.json"),
         &serde_json::to_vec_pretty(&proof)?,
     )?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     control.check()?;
     Ok(proof)
 }
@@ -1064,7 +1063,7 @@ where
         &trace.join("verified-album-original.json"),
         &serde_json::to_vec_pretty(&proof)?,
     )?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     control.check()?;
     Ok(Ok(proof))
 }
@@ -1438,7 +1437,7 @@ fn decode_batch(
         .map(|r| r.held.try_clone())
         .collect::<io::Result<Vec<_>>>()?;
     let (input, mut feed) = io::pipe()?;
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
     command
         .env_remove("FFREPORT")
         .args([
@@ -1460,7 +1459,7 @@ fn decode_batch(
             "-f",
             "jpeg_pipe",
             "-i",
-            "/proc/self/fd/0",
+            if cfg!(windows) { "pipe:0" } else { "/proc/self/fd/0" },
             "-map",
             "0:v:0",
             "-an",
@@ -1591,13 +1590,21 @@ fn held_geometry(
 
 /// Whether a held file is unchanged between two of its stats.
 fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.dev() == after.dev()
-        && before.ino() == after.ino()
-        && before.len() == after.len()
-        && before.mtime() == after.mtime()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
 }
 
 /// Synchronous offline integrity check of an already held regular file. This
@@ -1801,12 +1808,14 @@ async fn read_observed_file(
         (1..=MAX_IMAGE_BYTES).contains(&size) && expected.is_none_or(|n| n == size),
         "permanent artwork size {size} differs from {expected:?} or exceeds bound"
     );
-    let mut held = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .read(true)
-        .mode(0o600)
-        .open(local)?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut held = opts.open(local)?;
     let read = afc
         .read_exact_observed(path, size, MAX_IMAGE_BYTES, &mut held)
         .await?;
@@ -1826,13 +1835,7 @@ async fn read_observed_file(
     let readonly = File::open(local)?;
     for observed in [path_metadata, readonly.metadata()?] {
         ensure!(
-            written.dev() == observed.dev()
-                && written.ino() == observed.ino()
-                && written.len() == observed.len()
-                && written.mtime() == observed.mtime()
-                && written.mtime_nsec() == observed.mtime_nsec()
-                && written.ctime() == observed.ctime()
-                && written.ctime_nsec() == observed.ctime_nsec(),
+            unchanged(&written, &observed),
             "local artwork handle changed"
         );
     }
@@ -1884,7 +1887,7 @@ fn decode_jpeg_to_bound(
     cancelled: Arc<AtomicBool>,
 ) -> Result<[u8; 32]> {
     let metadata_before = held.metadata()?;
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
     command
         .env_remove("FFREPORT")
         .args([
@@ -1906,7 +1909,7 @@ fn decode_jpeg_to_bound(
             "-f",
             "jpeg_pipe",
             "-i",
-            "/proc/self/fd/0",
+            if cfg!(windows) { "pipe:0" } else { "/proc/self/fd/0" },
             "-map",
             "0:v:0",
             "-an",
@@ -1935,13 +1938,7 @@ fn decode_jpeg_to_bound(
     )?;
     let after = held.metadata()?;
     ensure!(
-        metadata_before.dev() == after.dev()
-            && metadata_before.ino() == after.ino()
-            && metadata_before.len() == after.len()
-            && metadata_before.mtime() == after.mtime()
-            && metadata_before.mtime_nsec() == after.mtime_nsec()
-            && metadata_before.ctime() == after.ctime()
-            && metadata_before.ctime_nsec() == after.ctime_nsec(),
+        unchanged(&metadata_before, &after),
         "held JPEG changed during decode"
     );
     Ok(digest)

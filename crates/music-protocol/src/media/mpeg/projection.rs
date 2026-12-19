@@ -213,136 +213,130 @@ pub fn unprojected_frames(source: &Source) -> BTreeSet<&str> {
         .collect()
 }
 
-/// A field's one value, as Apple's readers take one: a tag that holds the
-/// field more than once has to be edited to keep one. An empty value counts
-/// for none (`metadata::tag_value`).
-fn text(values: &[String], field: &str, required: bool) -> Result<Option<String>> {
-    let values: Vec<_> = tag_values(values).collect();
-    ensure!(
-        values.len() <= 1,
-        "{field} has {} values in the file's tag; edit the tag to keep one",
-        values.len()
-    );
-    let Some(value) = values.first() else {
-        ensure!(!required, "missing {field}");
-        return Ok(None);
-    };
-    valid(value, field)?;
-    Ok(Some((*value).to_owned()))
+/// Sanitize a single tag value: replace control characters with spaces, trim,
+/// and truncate to 4096 UTF-8 bytes so messy tags never block syncing.
+fn sanitize_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= 4096 {
+        return trimmed.to_owned();
+    }
+    let mut end = 4096;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
 }
 
-/// A value that says something, held to the catalogue's text rules.
-fn valid(value: &str, field: &str) -> Result<()> {
-    ensure!(
-        value.len() <= 4096 && !value.chars().any(char::is_control),
-        "invalid {field} text"
-    );
-    Ok(())
+/// First non-empty sanitized value, or `None` when absent.
+fn first_text(values: &[String]) -> Option<String> {
+    tag_values(values)
+        .map(sanitize_text)
+        .find(|value| !value.is_empty())
 }
 
-/// A FLAC's Vorbis comments name one artist per `ARTIST` entry and one
-/// composer per `COMPOSER` entry. Apple's sync reads no FLAC, so this is the
-/// host's rule: the distinct entries, each valid on its own, joined in file
-/// order with ", " into the one value the field holds. A single entry stays as
-/// it is, and an empty entry is no entry.
-fn joined(values: &[String], field: &str) -> Result<Vec<String>> {
-    let mut distinct: Vec<&str> = Vec::new();
-    for value in tag_values(values) {
-        if !distinct.contains(&value) {
-            distinct.push(value);
+/// Distinct non-empty sanitized values joined in file order with ", ".
+fn joined_text(values: &[String]) -> Option<String> {
+    let mut distinct: Vec<String> = Vec::new();
+    for raw in tag_values(values) {
+        let cleaned = sanitize_text(raw);
+        if !cleaned.is_empty() && !distinct.contains(&cleaned) {
+            distinct.push(cleaned);
         }
     }
-    if distinct.len() > 1 {
-        for value in &distinct {
-            valid(value, field)?;
+    if distinct.is_empty() {
+        return None;
+    }
+    let merged = distinct.join(", ");
+    Some(sanitize_text(&merged))
+}
+
+fn sanitize_genre(values: &[String]) -> Option<String> {
+    let raw = first_text(values)?;
+    if raw.starts_with('(') {
+        if let Some((_, rest)) = raw.split_once(')') {
+            let trimmed = rest.trim();
+            return if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
         }
-        return Ok(vec![distinct.join(", ")]);
+        return None;
     }
-    Ok(distinct.into_iter().map(str::to_owned).collect())
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw)
 }
 
-fn numbering(number: Option<u32>, total: Option<u32>, field: &str) -> Result<()> {
-    ensure!(
-        number != Some(0) && total != Some(0),
-        "zero {field} numbering"
-    );
-    ensure!(
-        total.is_none() || number.is_some(),
-        "{field} total without a number"
-    );
-    if let (Some(number), Some(total)) = (number, total) {
-        ensure!(number <= total, "{field} number exceeds total");
+fn sanitize_year(values: &[String]) -> Option<u32> {
+    let raw = first_text(values)?;
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 4 || !bytes[4].is_ascii_digit())
+    {
+        let year = raw[..4].parse::<u32>().ok()?;
+        if year > 0 {
+            return Some(year);
+        }
     }
-    Ok(())
+    None
 }
 
-/// The catalogue fields `source`'s tags give. A FLAC's repeated artists,
-/// composers and their sort names are joined (see `joined`); every other
-/// repeated field, and every repeated field of another format, is refused.
-/// An empty value is no value.
+fn sanitize_numbering(number: Option<u32>, total: Option<u32>) -> (Option<u32>, Option<u32>) {
+    let number = number.filter(|&n| n > 0);
+    let total = total.filter(|&t| t > 0);
+    match (number, total) {
+        (Some(n), Some(t)) if n <= t => (Some(n), Some(t)),
+        (Some(n), _) => (Some(n), None),
+        (None, _) => (None, None),
+    }
+}
+
+/// The catalogue fields `source`'s tags give, normalizing multi-value and
+/// messy tags instead of refusing tracks.
 pub fn project(source: &Source) -> Result<Metadata> {
     project_tags(&source.metadata, source.format() == Format::Flac)
 }
 
-fn project_tags(tags: &Tags, flac: bool) -> Result<Metadata> {
-    numbering(tags.track, tags.track_total, "track")?;
-    numbering(tags.disc, tags.disc_total, "disc")?;
-    // A full date (`2024-05-01`, `2024-05-01T07:00:00Z`) gives its year.
-    let year = text(&tags.release_date, "release date", false)?
-        .map(|value| {
-            ensure!(
-                value.len() >= 4
-                    && value.as_bytes()[..4].iter().all(u8::is_ascii_digit)
-                    && (value.len() == 4 || value.as_bytes()[4] == b'-'),
-                "a release date must start with a four-digit year"
-            );
-            let year = value[..4].parse::<u32>()?;
-            ensure!(year != 0, "zero release year");
-            Ok(year)
-        })
-        .transpose()?;
-    let genre = text(&tags.genre, "genre", false)?;
-    if let Some(genre) = &genre {
-        ensure!(
-            !genre.bytes().all(|b| b.is_ascii_digit()) && !genre.starts_with('('),
-            "numeric ID3 genres require an explicit label mapping"
-        );
+fn project_tags(tags: &Tags, _flac: bool) -> Result<Metadata> {
+    let (track, track_total) = sanitize_numbering(tags.track, tags.track_total);
+    let (disc, disc_total) = sanitize_numbering(tags.disc, tags.disc_total);
+    let year = sanitize_year(&tags.release_date);
+    let genre = sanitize_genre(&tags.genre);
+    let mut album_artist = joined_text(&tags.album_artist);
+    if tags.compilation == Some(true) && album_artist.is_none() {
+        album_artist = Some("Various Artists".to_owned());
     }
-    let (artist, sort_artist, composer, sort_composer) = if flac {
-        (
-            joined(&tags.artist, "artist")?,
-            joined(&tags.sort_artist, "sort artist")?,
-            joined(&tags.composer, "composer")?,
-            joined(&tags.sort_composer, "sort composer")?,
-        )
-    } else {
-        (
-            tags.artist.clone(),
-            tags.sort_artist.clone(),
-            tags.composer.clone(),
-            tags.sort_composer.clone(),
-        )
-    };
+    let comment = tags
+        .catalogue_comments()
+        .into_iter()
+        .map(sanitize_text)
+        .find(|value| !value.is_empty());
     Ok(Metadata {
-        comment: crate::media::metadata::comment_text(&tags.catalogue_comments())?
-            .map(str::to_owned),
-        sort_title: text(&tags.sort_title, "sort title", false)?,
-        sort_artist: text(&sort_artist, "sort artist", false)?,
-        sort_album: text(&tags.sort_album, "sort album", false)?,
-        sort_album_artist: text(&tags.sort_album_artist, "sort album artist", false)?,
-        sort_composer: text(&sort_composer, "sort composer", false)?,
-        title: text(&tags.title, "title", true)?.context("missing title")?,
-        artist: text(&artist, "artist", true)?.context("missing artist")?,
-        album: text(&tags.album, "album", true)?.context("missing album")?,
-        album_artist: text(&tags.album_artist, "album artist", false)?,
+        comment,
+        sort_title: first_text(&tags.sort_title),
+        sort_artist: joined_text(&tags.sort_artist),
+        sort_album: first_text(&tags.sort_album),
+        sort_album_artist: joined_text(&tags.sort_album_artist),
+        sort_composer: joined_text(&tags.sort_composer),
+        title: first_text(&tags.title).unwrap_or_else(|| "Untitled".to_owned()),
+        artist: joined_text(&tags.artist).unwrap_or_else(|| "Unknown Artist".to_owned()),
+        album: first_text(&tags.album).unwrap_or_else(|| "Unknown Album".to_owned()),
+        album_artist,
         genre,
-        composer: text(&composer, "composer", false)?,
-        copyright: text(&tags.copyright, "copyright", false)?,
+        composer: joined_text(&tags.composer),
+        copyright: first_text(&tags.copyright),
         year,
-        track: tags.track,
-        track_total: tags.track_total,
-        disc: tags.disc,
-        disc_total: tags.disc_total,
+        track,
+        track_total,
+        disc,
+        disc_total,
         compilation: tags.compilation,
     })
 }

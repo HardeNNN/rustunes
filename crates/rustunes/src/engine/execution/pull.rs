@@ -17,12 +17,13 @@
 //! journal that binds nothing (`write_unbound`).
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, File, OpenOptions},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    fs::{self, File},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+#[cfg(all(test, unix))]
+use std::os::unix::fs::DirBuilderExt;
 use tokio::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -135,7 +136,7 @@ pub(crate) async fn run(request: Request<'_>, engine: &crate::engine::Engine) ->
     // Files an earlier `pull --tracks` placed outside the library are matched
     // too, so a second pull does not copy them again.
     if let Some(into) = request.tracks_into {
-        let into = fs::canonicalize(into)?;
+        let into = crate::platform::canonicalize(into)?;
         match &mut library {
             Some(library) if library.holds(&into) => {}
             Some(library) => {
@@ -351,7 +352,7 @@ pub(crate) fn deleted_on_phone(
         return Ok(None);
     }
     let scratch = run.join("earlier-journals");
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    crate::platform::create_private_dir(&scratch)?;
     let prior = crate::engine::state::journal::read_prior(journal, &scratch.join("0"))?;
     if !prior.unfinished.is_empty() || !prior.unreadable.is_empty() {
         return Ok(None);
@@ -509,7 +510,7 @@ fn find_prior(
     run: &Path,
 ) -> Result<Option<Found>> {
     let scratch = run.join("earlier-journals");
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    crate::platform::create_private_dir(&scratch)?;
     if journal.try_exists()? {
         let superseded = match Journal::open_read_only(journal, identity) {
             Ok(_) => false,
@@ -666,7 +667,7 @@ async fn prove_covers(
     if checks.is_empty() {
         return Ok(covers);
     }
-    fs::DirBuilder::new().mode(0o700).create(&traces)?;
+    crate::platform::create_private_dir(&traces)?;
     let mut current = current::capture_controlled(
         &traces.join("state"),
         identity,
@@ -742,9 +743,7 @@ async fn prove_covers(
                 refreshes += 1;
                 // The covers still to read go in new directories.
                 again += 1;
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(traces.join(format!("again-{again}")))?;
+                crate::platform::create_private_dir(&traces.join(format!("again-{again}")))?;
                 checks = checks
                     .iter()
                     .map(|check| check.again(&traces, again))
@@ -1112,7 +1111,7 @@ fn write(
         fs::rename(target, &previous)?;
     }
     fs::rename(&building, target)?;
-    File::open(parent)?.sync_all()?;
+    crate::platform::sync_dir(parent)?;
     Ok(())
 }
 
@@ -1143,7 +1142,7 @@ async fn copy_unbound(
     if copyable.is_empty() {
         return Ok(());
     }
-    let into = fs::canonicalize(into)?;
+    let into = crate::platform::canonicalize(into)?;
     let provider = device::provider().await?;
     let mut afc = tokio::time::timeout(
         Duration::from_secs(20),
@@ -1193,11 +1192,7 @@ async fn copy_unbound(
             // Only an interrupted pull leaves this name.
             fs::remove_file(&staged)?;
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)?;
+        let mut file = crate::platform::open_private_new(&staged)?;
         let (copied, closed) = copy::read_file(
             &mut afc,
             &phone,
@@ -1244,11 +1239,12 @@ async fn copy_unbound(
         fs::hard_link(&staged, &destination)
             .with_context(|| format!("placing {}", destination.display()))?;
         fs::remove_file(&staged)?;
+        #[cfg(unix)]
         fs::set_permissions(
             &destination,
             std::os::unix::fs::PermissionsExt::from_mode(0o644),
         )?;
-        File::open(&into)?.sync_all()?;
+        crate::platform::sync_dir(&into)?;
         reconciled.pulled.push(Pulled {
             content: Content {
                 source: identity,

@@ -11,7 +11,6 @@ use music_protocol::catalogue::sqlite::Catalog;
 use music_protocol::media::format::Format;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::Read,
 };
 
@@ -70,7 +69,12 @@ pub fn generate(
     }
     Ok(candidates)
 }
-type AllocationContext = (File, BTreeSet<u64>, BTreeSet<String>, Vec<String>);
+type AllocationContext = (
+    crate::platform::SystemRandom,
+    BTreeSet<u64>,
+    BTreeSet<String>,
+    Vec<String>,
+);
 fn allocation_context(catalog: &Catalog, journal: Option<&Journal>) -> Result<AllocationContext> {
     let mut occupied = catalog.represented_sync_ids().clone();
     let mut paths: BTreeSet<_> = catalog
@@ -96,7 +100,7 @@ fn allocation_context(catalog: &Catalog, journal: Option<&Journal>) -> Result<Al
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let random = File::open("/dev/urandom")?;
+    let random = crate::platform::SystemRandom;
     Ok((
         random,
         occupied,

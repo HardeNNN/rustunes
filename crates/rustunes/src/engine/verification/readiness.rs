@@ -4,7 +4,7 @@
 //!
 //! Nothing is written to the phone. The database is copied into the caller's
 //! private trace directory.
-use std::{collections::BTreeMap, os::unix::fs::DirBuilderExt, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use idevice::{IdeviceService, lockdown::LockdownClient, provider::IdeviceProvider};
@@ -361,13 +361,11 @@ pub(crate) async fn inspect(
     trace: &Path,
     deadline: Instant,
 ) -> Result<Inspection> {
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(trace)
+    crate::platform::create_private_dir(trace)
         .context("inspection trace directory must be new")?;
     let details = lockdown_details(provider, deadline).await?;
     let afc_trace = trace.join("afc");
-    std::fs::DirBuilder::new().mode(0o700).create(&afc_trace)?;
+    crate::platform::create_private_dir(&afc_trace)?;
     let mut afc = Transfer::connect(provider, &afc_trace, deadline).await?;
     let mut paths = Vec::new();
     for path in PATHS {

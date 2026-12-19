@@ -1,6 +1,7 @@
 //! iPhone Music synchronization application and engine.
 pub mod cli;
 pub mod engine;
+pub(crate) mod platform;
 
 #[cfg(test)]
 #[path = "../../../tests/support/transferred.rs"]

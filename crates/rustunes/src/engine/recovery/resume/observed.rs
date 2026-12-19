@@ -135,9 +135,7 @@ pub(super) async fn observe(
     trace: &Path,
     control: &Control,
 ) -> Result<Observed> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(trace)
+    crate::platform::create_private_dir(trace)
         .context("recovery trace directory must be new")?;
     let run = trace.join("observation");
     create_trace(&run)?;

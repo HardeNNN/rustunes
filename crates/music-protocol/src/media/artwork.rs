@@ -8,7 +8,6 @@
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -227,14 +226,7 @@ pub fn sent_cover(image: &[u8], header: u32) -> Result<Cover> {
 }
 
 fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    right.file_type().is_file()
-        && left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
+    crate::media::held_source::same_file(left, right)
 }
 
 #[derive(Clone, Copy)]

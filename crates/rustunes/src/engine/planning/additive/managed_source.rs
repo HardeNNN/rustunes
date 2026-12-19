@@ -12,7 +12,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -58,7 +57,7 @@ fn directory_in(p: &Path, checked: &mut Checked) -> Result<()> {
     }
     let m = fs::symlink_metadata(p)?;
     ensure!(
-        m.is_dir() && m.permissions().mode() & 0o777 == 0o700,
+        crate::platform::is_private_dir(&m),
         "managed evidence directory is not private"
     );
     checked
@@ -91,24 +90,23 @@ impl Held {
             checked,
         )?;
         let before = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        let single_link = {
+            use std::os::unix::fs::MetadataExt;
+            before.nlink() == 1
+        };
+        #[cfg(not(unix))]
+        let single_link = true;
         ensure!(
             before.is_file()
                 && !before.file_type().is_symlink()
-                && before.nlink() == 1
+                && single_link
                 && before.len() > 0
                 && before.len() <= cap,
             "managed evidence file size/type/link bound"
         );
         let mut f = File::open(path)?;
-        let same = |a: &fs::Metadata, b: &fs::Metadata| {
-            a.dev() == b.dev()
-                && a.ino() == b.ino()
-                && a.len() == b.len()
-                && a.mtime() == b.mtime()
-                && a.mtime_nsec() == b.mtime_nsec()
-                && a.ctime() == b.ctime()
-                && a.ctime_nsec() == b.ctime_nsec()
-        };
+        let same = |a: &fs::Metadata, b: &fs::Metadata| crate::platform::same_file(a, b);
         ensure!(
             same(&before, &f.metadata()?),
             "managed evidence changed before open"

@@ -28,7 +28,6 @@
 //! finishes.
 use std::{
     future::Future,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -481,7 +480,7 @@ async fn first_session(
     let afc_trace = plan.run.join("afc");
     let atc_trace = plan.run.join("atc");
     for trace in [&afc_trace, &atc_trace] {
-        std::fs::DirBuilder::new().mode(0o700).create(trace)?;
+        crate::platform::create_private_dir(trace)?;
     }
     let mut afc = Transfer::connect(provider, &afc_trace, deadline).await?;
     let templates = templates::build(

@@ -82,12 +82,11 @@ pub(super) fn run(request: PlanRequest<'_>, engine: &Engine) -> Result<PlanResul
     engine.check()?;
     if let Some(path) = request.output {
         private_write(path, &serialized)?;
-        File::open(
+        crate::platform::sync_dir(
             path.parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        )?;
         engine.emit(Event::PlanSaved(path))?;
     }
     Ok(PlanResult {

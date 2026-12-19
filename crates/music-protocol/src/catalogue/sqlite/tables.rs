@@ -303,6 +303,7 @@ pub fn directory(p: &Path) -> Result<()> {
     }
     d.create(p)
         .context("create new private SQL evidence directory")?;
+    #[cfg(unix)]
     File::open(p.parent().context("directory parent absent")?)?.sync_all()?;
     Ok(())
 }
@@ -337,6 +338,7 @@ fn durable_checked(p: &Path, bytes: &[u8], budget: Option<&Budget>) -> Result<[u
     if let Some(budget) = budget {
         budget.check()?;
     }
+    #[cfg(unix)]
     File::open(p.parent().context("evidence parent absent")?)?.sync_all()?;
     if let Some(budget) = budget {
         budget.check()?;

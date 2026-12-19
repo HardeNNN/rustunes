@@ -11,7 +11,6 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -319,9 +318,41 @@ impl music_protocol::protocol::session::StartedOperation for StartedPermit {
     }
 }
 
+struct DirHandle {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl DirHandle {
+    fn sync_all(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.file.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.path;
+            Ok(())
+        }
+    }
+
+    fn metadata(&self) -> std::io::Result<fs::Metadata> {
+        #[cfg(unix)]
+        {
+            self.file.metadata()
+        }
+        #[cfg(not(unix))]
+        {
+            fs::symlink_metadata(&self.path)
+        }
+    }
+}
+
 pub struct Journal {
     connection: Connection,
-    directory: File,
+    directory: DirHandle,
     // Original validated namespace, retained even when SQLite reads a private clone.
     directory_path: PathBuf,
     database: File,
@@ -339,25 +370,25 @@ impl Journal {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(directory)
+        crate::platform::create_private_dir(directory)
             .context("creating private journal directory")?;
-        File::open(parent)?.sync_all()?;
+        crate::platform::sync_dir(parent)?;
         let directory_file = private_directory(directory)?;
         let path = directory.join(DB_NAME);
-        let database = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let database = opts.open(&path)?;
         database.sync_all()?;
         directory_file.sync_all()?;
         let mut connection = connect(&path)?;
         configure(&connection)?;
         let mut nonce = [0; 32];
-        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        crate::platform::fill_random(&mut nonce)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(SCHEMA)?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
@@ -370,7 +401,7 @@ impl Journal {
         Ok(Self {
             connection,
             directory: directory_file,
-            directory_path: fs::canonicalize(directory)?,
+            directory_path: crate::platform::canonicalize(directory)?,
             database,
             nonce,
             poisoned,
@@ -421,9 +452,7 @@ impl Journal {
         let path = directory.join(DB_NAME);
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
-            metadata.is_file()
-                && metadata.nlink() == 1
-                && metadata.permissions().mode() & 0o777 == 0o600,
+            is_private_journal_file(&metadata),
             "journal must be a private regular file"
         );
         let database = OpenOptions::new()
@@ -432,7 +461,7 @@ impl Journal {
             .open(&path)?;
         let opened = database.metadata()?;
         ensure!(
-            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
+            crate::platform::same_file(&opened, &metadata),
             "journal changed while opening"
         );
         let read_only_copy = if read_only {
@@ -478,7 +507,7 @@ impl Journal {
         Ok(Self {
             connection,
             directory: directory_file,
-            directory_path: fs::canonicalize(directory)?,
+            directory_path: crate::platform::canonicalize(directory)?,
             database,
             nonce,
             poisoned: false,
@@ -568,7 +597,7 @@ impl Journal {
         );
         let source = source.to_str().context("source path is not UTF-8")?;
         ensure!(
-            source.starts_with('/') && (2..=4096).contains(&source.len()),
+            Path::new(source).is_absolute() && (2..=4096).contains(&source.len()),
             "source path must be absolute"
         );
         let tx = self
@@ -963,22 +992,74 @@ impl Journal {
     }
 }
 
-fn private_directory(path: &Path) -> Result<File> {
+fn is_private_journal_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.permissions().mode() & 0o777 == 0o600
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn read_at_offset(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+}
+
+fn read_exact_at_offset(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = read_at_offset(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn private_directory(path: &Path) -> Result<DirHandle> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
+        crate::platform::is_private_dir(&metadata),
         "journal directory must be private and nonsymlink"
     );
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let opened = file.metadata()?;
-    ensure!(
-        opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-        "journal directory changed while opening"
-    );
-    Ok(file)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let opened = file.metadata()?;
+        ensure!(
+            crate::platform::same_dir(&opened, &metadata),
+            "journal directory changed while opening"
+        );
+        Ok(DirHandle { file })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DirHandle {
+            path: path.to_path_buf(),
+        })
+    }
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -1024,7 +1105,7 @@ impl ReadOnlyCopy {
                 std::process::id(),
                 READ_ONLY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
-            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            match crate::platform::create_private_dir(&directory) {
                 Ok(()) => {
                     let mut copy = Self {
                         directory,
@@ -1032,11 +1113,8 @@ impl ReadOnlyCopy {
                         source_metadata: source.metadata()?,
                         schema_checked: std::sync::OnceLock::new(),
                     };
-                    let mut destination = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(copy.directory.join(DB_NAME))?;
+                    let mut destination =
+                        crate::platform::open_private_new(&copy.directory.join(DB_NAME))?;
                     copy.sha256 = read_only_bytes(source, bytes, &mut destination)?;
                     return Ok(copy);
                 }
@@ -1079,14 +1157,14 @@ fn read_only_bytes(source: &File, bytes: u64, output: &mut impl Write) -> Result
     let mut offset = 0;
     while offset < bytes {
         let count = usize::try_from((bytes - offset).min(buffer.len() as u64))?;
-        source.read_exact_at(&mut buffer[..count], offset)?;
+        read_exact_at_offset(source, &mut buffer[..count], offset)?;
         hash.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
         offset += count as u64;
     }
     let mut extra = [0];
     ensure!(
-        source.read_at(&mut extra, bytes)? == 0,
+        read_at_offset(source, &mut extra, bytes)? == 0,
         "journal grew during read-only opening"
     );
     Ok(hash.finalize().into())
@@ -1094,7 +1172,7 @@ fn read_only_bytes(source: &File, bytes: u64, output: &mut impl Write) -> Result
 
 fn require_source_unchanged(
     directory: &Path,
-    directory_file: &File,
+    directory_file: &DirHandle,
     database: &File,
     before: &fs::Metadata,
     expected_sha256: Option<[u8; 32]>,
@@ -1104,7 +1182,7 @@ fn require_source_unchanged(
     let held = directory_file.metadata()?;
     let current = current_directory.metadata()?;
     ensure!(
-        held.dev() == current.dev() && held.ino() == current.ino(),
+        crate::platform::same_dir(&held, &current),
         "journal directory changed during read-only opening"
     );
     if let Some(expected_sha256) = expected_sha256 {
@@ -1116,19 +1194,23 @@ fn require_source_unchanged(
     let path = fs::symlink_metadata(directory.join(DB_NAME))?;
     let opened = database.metadata()?;
     for after in [&path, &opened] {
-        ensure!(
-            after.is_file()
-                && after.nlink() == 1
-                && after.permissions().mode() & 0o777 == 0o600
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            is_private_journal_file(after)
                 && after.dev() == before.dev()
                 && after.ino() == before.ino()
                 && after.len() == before.len()
                 && after.mtime() == before.mtime()
                 && after.mtime_nsec() == before.mtime_nsec()
                 && after.ctime() == before.ctime()
-                && after.ctime_nsec() == before.ctime_nsec(),
-            "journal changed during read-only opening"
-        );
+                && after.ctime_nsec() == before.ctime_nsec()
+        };
+        #[cfg(not(unix))]
+        let same = is_private_journal_file(after)
+            && after.len() == before.len()
+            && after.modified().ok() == before.modified().ok();
+        ensure!(same, "journal changed during read-only opening");
     }
     require_quiescent_read_only(directory, database)?;
     Ok(())
@@ -1143,8 +1225,7 @@ fn require_quiescent_read_only(directory: &Path, database: &File) -> Result<()> 
         }
     }
     let mut header = [0; 20];
-    std::os::unix::fs::FileExt::read_exact_at(database, &mut header, 0)
-        .context("read journal database header")?;
+    read_exact_at_offset(database, &mut header, 0).context("read journal database header")?;
     ensure!(
         &header[..16] == b"SQLite format 3\0" && header[18] == 1 && header[19] == 1,
         "read-only journal requires existing rollback mode"
@@ -1265,7 +1346,7 @@ fn validate_schema(connection: &Connection) -> Result<()> {
 fn durable_commit(
     transaction: Transaction<'_>,
     database: &File,
-    directory: &File,
+    directory: &DirHandle,
     poisoned: &mut bool,
 ) -> Result<()> {
     *poisoned = true; // Commit/fsync failure has an uncertain outcome; no permit.

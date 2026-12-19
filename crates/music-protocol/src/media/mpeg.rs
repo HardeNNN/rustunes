@@ -12,9 +12,10 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 pub mod gapless;
 pub mod projection;
@@ -239,10 +240,11 @@ pub fn read(path: &Path) -> Result<Source> {
             && (1..=MAX_BYTES).contains(&before.len()),
         "MP3 source must be a bounded regular nonsymlink file"
     );
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts.open(path)?;
     ensure!(
         same(&before, &file.metadata()?),
         "MP3 source changed before open"

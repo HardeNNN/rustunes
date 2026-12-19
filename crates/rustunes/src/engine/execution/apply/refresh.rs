@@ -9,9 +9,8 @@ use anyhow::{Context, Result, ensure};
 use music_protocol::catalogue::sqlite::Catalog;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -164,9 +163,9 @@ pub(super) fn copy_before(
     control: &Control,
 ) -> Result<()> {
     control.check()?;
-    fs::DirBuilder::new().mode(0o700).create(target)?;
+    crate::platform::create_private_dir(target)?;
     let catalog = target.join(receipt::CATALOG);
-    fs::DirBuilder::new().mode(0o700).create(&catalog)?;
+    crate::platform::create_private_dir(&catalog)?;
     for (file, hash) in receipt::bound_files(current) {
         copy_file(&file.at(source), &file.at(target), hash, file.cap, control)?;
     }
@@ -174,9 +173,9 @@ pub(super) fn copy_before(
         current.catalog.source_hashes().wal.is_some() || !receipt::WAL.at(source).try_exists()?,
         "unbound WAL beside before capture"
     );
-    File::open(&catalog)?.sync_all()?;
-    File::open(target)?.sync_all()?;
-    File::open(target.parent().context("before parent missing")?)?.sync_all()?;
+    crate::platform::sync_dir(&catalog)?;
+    crate::platform::sync_dir(target)?;
+    crate::platform::sync_dir(target.parent().context("before parent missing")?)?;
     control.check()
 }
 
@@ -191,20 +190,20 @@ fn copy_file(
         cap <= music_protocol::protocol::transfer::MAX_CATALOG,
         "retained before file exceeds bound"
     );
-    let mut input = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(source)?;
+    let mut input = crate::platform::open_read_nofollow(source)?;
     let before = input.metadata()?;
+    #[cfg(unix)]
+    let single_link = {
+        use std::os::unix::fs::MetadataExt;
+        before.nlink() == 1
+    };
+    #[cfg(not(unix))]
+    let single_link = true;
     ensure!(
-        before.is_file() && before.nlink() == 1 && before.len() <= cap,
+        before.is_file() && single_link && before.len() <= cap,
         "unsupported retained before file"
     );
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(target)?;
+    let mut output = crate::platform::open_private_new(target)?;
     let mut sha = Sha256::new();
     let mut total = 0u64;
     let mut chunk = [0; 65536];
@@ -223,20 +222,9 @@ fn copy_file(
     }
     let after = input.metadata()?;
     let path = fs::symlink_metadata(source)?;
-    let identity = |m: &fs::Metadata| {
-        (
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    };
     ensure!(
-        identity(&before) == identity(&after)
-            && identity(&before) == identity(&path)
+        crate::platform::same_file(&before, &after)
+            && crate::platform::same_file(&before, &path)
             && total == before.len()
             && <[u8; 32]>::from(sha.finalize()) == expected,
         "retained before file changed or differs from captured digest"

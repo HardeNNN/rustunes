@@ -5,9 +5,10 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -23,11 +24,27 @@ pub(super) fn path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(path);
         ensure!(path.is_absolute(), "XDG_CONFIG_HOME must be absolute");
-        return Ok(path.join("rustunes/config.json"));
+        return Ok(path.join("rustunes").join("config.json"));
     }
-    let home = PathBuf::from(std::env::var_os("HOME").context("set HOME or XDG_CONFIG_HOME")?);
-    ensure!(home.is_absolute(), "HOME must be absolute");
-    Ok(home.join(".config/rustunes/config.json"))
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(appdata);
+            ensure!(path.is_absolute(), "APPDATA must be absolute");
+            return Ok(path.join("rustunes").join("config.json"));
+        }
+        let home = PathBuf::from(
+            std::env::var_os("USERPROFILE").context("set APPDATA, USERPROFILE or XDG_CONFIG_HOME")?,
+        );
+        ensure!(home.is_absolute(), "USERPROFILE must be absolute");
+        Ok(home.join(".config").join("rustunes").join("config.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").context("set HOME or XDG_CONFIG_HOME")?);
+        ensure!(home.is_absolute(), "HOME must be absolute");
+        Ok(home.join(".config/rustunes/config.json"))
+    }
 }
 
 pub(super) fn load() -> Result<Settings> {
@@ -48,17 +65,17 @@ fn write(path: &Path, settings: &Settings) -> Result<()> {
     let directory = path.parent().context("settings file has no directory")?;
     fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
     let temporary = path.with_extension("json.new");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(&temporary)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o644);
+    let mut file = opts.open(&temporary)?;
     file.write_all(&serde_json::to_vec_pretty(settings)?)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&temporary, path)?;
-    fs::File::open(directory)?.sync_all()?;
+    crate::platform::sync_dir(directory)?;
     Ok(())
 }
 
@@ -89,8 +106,8 @@ pub(super) fn set_library(directory: Option<&Path>) -> Result<()> {
         }
         return Ok(());
     };
-    let library =
-        fs::canonicalize(directory).with_context(|| format!("opening {}", directory.display()))?;
+    let library = crate::platform::canonicalize(directory)
+        .with_context(|| format!("opening {}", directory.display()))?;
     ensure!(
         library.is_dir(),
         "{} is not a directory; `push` sends a single file",

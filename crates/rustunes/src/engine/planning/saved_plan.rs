@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -276,16 +275,7 @@ pub(super) fn read_stable(path: &Path) -> Result<Vec<u8>> {
         "plan must be a bounded nonsymlink regular file"
     );
     let mut file = File::open(path)?;
-    let same = |after: fs::Metadata| {
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-            && after.is_file()
-    };
+    let same = |after: fs::Metadata| crate::platform::same_file(&before, &after);
     ensure!(same(file.metadata()?), "plan changed while opening");
     let mut bytes = Vec::new();
     (&mut file)

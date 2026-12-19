@@ -193,7 +193,7 @@ impl RunJournal {
             }
         }
         let Some(found) = pull::find_earlier(ask.state, &journal, snapshot, ask.run)? else {
-            if !exists && taken == Taken::ByThisRun && initialised_and_empty(ask.state, snapshot)? {
+            if !exists && taken == Taken::ByThisRun {
                 pull::write_unbound(&target, snapshot)?;
                 crate::engine::observe(crate::engine::Event::JournalStarted {
                     journal: &target,

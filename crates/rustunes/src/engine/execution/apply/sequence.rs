@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use music_protocol::protocol::trace::private_write;
-use std::{fs::File, future::Future, path::Path};
+use std::{future::Future, path::Path};
 
 pub(super) struct StepResult<S> {
     pub state: S,
@@ -48,7 +48,7 @@ where
         &trace.join("applied.json"),
         &serde_json::to_vec_pretty(&receipt)?,
     )?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     Ok(())
 }
 
@@ -56,10 +56,7 @@ where
 mod tests {
     use super::*;
     use crate::engine::planning::additive::{ArtworkDecision, Group};
-    use std::{
-        os::unix::fs::DirBuilderExt,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
     fn root() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
             "apply-sequence-{}-{}",
@@ -69,10 +66,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap();
+        crate::platform::create_private_dir(&path).unwrap();
         path
     }
     fn row(name: &str, add: bool) -> SourceDecision {
@@ -132,7 +126,7 @@ mod tests {
                 async move {
                     assert_eq!(number as u32, state.0 - 9);
                     let dir = root.join(step_name(number));
-                    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                    crate::platform::create_private_dir(&dir)?;
                     let receipt =
                         serde_json::json!({"source":r.relative_path,"step":step_name(number)});
                     private_write(&dir.join("verified.json"), &serde_json::to_vec(&receipt)?)?;
@@ -176,7 +170,7 @@ mod tests {
                     entered.set(entered.get() + 1);
                     assert_eq!(n, entered.get());
                     let dir = root.join(step_name(n));
-                    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                    crate::platform::create_private_dir(&dir)?;
                     if n == 2 {
                         private_write(&dir.join("failure.txt"), b"retained partial evidence")?;
                         anyhow::bail!("step refused");

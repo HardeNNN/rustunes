@@ -8,7 +8,6 @@
 use std::{
     fs::{self, File, Metadata},
     io::{Read, Seek},
-    os::unix::fs::MetadataExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
@@ -111,7 +110,12 @@ pub fn read(path: &Path, expected: &Timing) -> Result<DecodedFingerprint> {
             "-f",
             "mov",
             "-i",
-            "/proc/self/fd/0",
+        ]);
+    #[cfg(unix)]
+    command.arg(if cfg!(windows) { "pipe:0" } else { "/proc/self/fd/0" });
+    #[cfg(not(unix))]
+    command.arg(path);
+    command.args([
             "-map",
             "0:a:0",
             "-vn",
@@ -126,8 +130,11 @@ pub fn read(path: &Path, expected: &Timing) -> Result<DecodedFingerprint> {
             "-f",
             "s16le",
             "pipe:1",
-        ])
-        .stdin(Stdio::from(file.try_clone()?));
+        ]);
+    #[cfg(unix)]
+    command.stdin(Stdio::from(file.try_clone()?));
+    #[cfg(not(unix))]
+    command.stdin(Stdio::null());
     let pcm_sha256 = decode(&mut command, expected_bytes, deadline, TERMINATION_RESERVE)?;
     stable(path, &file, &before)?;
     ensure!(
@@ -175,13 +182,7 @@ fn stable(path: &Path, file: &File, before: &Metadata) -> Result<()> {
     for now in [file.metadata()?, fs::symlink_metadata(path)?] {
         regular(&now)?;
         ensure!(
-            before.dev() == now.dev()
-                && before.ino() == now.ino()
-                && before.len() == now.len()
-                && before.mtime() == now.mtime()
-                && before.mtime_nsec() == now.mtime_nsec()
-                && before.ctime() == now.ctime()
-                && before.ctime_nsec() == now.ctime_nsec(),
+            crate::media::held_source::same_file(before, &now),
             "PCM source handle or path changed"
         );
     }

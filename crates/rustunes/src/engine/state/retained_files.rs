@@ -7,9 +7,8 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -41,36 +40,24 @@ pub fn digest(s: &str) -> Result<[u8; 32]> {
 pub fn directory(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
-        m.is_dir()
-            && !m.file_type().is_symlink()
-            && m.permissions().mode() & 0o777 == 0o700
+        crate::platform::is_private_dir(&m)
             && path.is_absolute()
-            && path.canonicalize()? == path,
+            && crate::platform::canonicalize(path)? == crate::platform::strip_verbatim(path.to_path_buf()),
         "evidence directory must be canonical nonsymlink mode 0700"
     );
     Ok(())
 }
 fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    b.is_file()
-        && a.dev() == b.dev()
-        && a.ino() == b.ino()
-        && a.len() == b.len()
-        && a.mtime() == b.mtime()
-        && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
+    crate::platform::same_file(a, b)
 }
 pub fn read(path: &Path, cap: u64) -> Result<Vec<u8>> {
     directory(path.parent().context("missing input parent")?)?;
     let m = fs::symlink_metadata(path)?;
     ensure!(
-        m.is_file() && m.permissions().mode() & 0o077 == 0 && m.len() <= cap,
+        crate::platform::is_private_file(&m) && m.len() <= cap,
         "input must be bounded private regular file"
     );
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut f = crate::platform::open_read_nofollow(path)?;
     ensure!(same(&m, &f.metadata()?), "input changed during open");
     let mut b = Vec::new();
     (&mut f).take(cap + 1).read_to_end(&mut b)?;
@@ -112,13 +99,10 @@ fn file_hash_checked(
     directory(path.parent().context("missing input parent")?)?;
     let m = fs::symlink_metadata(path)?;
     ensure!(
-        m.is_file() && m.permissions().mode() & 0o077 == 0 && m.len() <= cap,
+        crate::platform::is_private_file(&m) && m.len() <= cap,
         "input must be bounded private regular file"
     );
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut f = crate::platform::open_read_nofollow(path)?;
     ensure!(same(&m, &f.metadata()?), "input changed during open");
     check_hash_control(control)?;
     let mut hash = Sha256::new();
@@ -146,23 +130,18 @@ fn file_hash_checked(
 }
 #[cfg(test)]
 pub fn make_directory(path: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     directory(path.parent().context("missing output parent")?)?;
-    fs::DirBuilder::new().mode(0o700).create(path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    crate::platform::create_private_dir(path)?;
+    crate::platform::sync_dir(path.parent().unwrap())?;
     Ok(())
 }
 pub fn write(path: &Path, b: &[u8]) -> Result<()> {
     directory(path.parent().context("missing output parent")?)?;
-    let mut f = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+    let mut f = crate::platform::open_private_new(path)?;
     f.write_all(b)?;
     f.sync_all()?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    drop(f);
+    crate::platform::sync_dir(path.parent().unwrap())?;
     Ok(())
 }
 

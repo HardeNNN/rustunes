@@ -5,7 +5,6 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,20 +15,15 @@ use sha2::{Digest, Sha256};
 pub fn private_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => ensure!(
-            metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata.permissions().mode() & 0o777 == 0o700,
+            crate::platform::is_private_dir(&metadata),
             "state directory must be a private nonsymlink directory (mode 0700): {}",
             path.display()
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)?;
+            crate::platform::create_private_dir_all(path)?;
             // Recheck after creation; never silently adopt an unsafe directory.
             private_directory(path)?;
-            File::open(parent(path))?.sync_all()?;
+            crate::platform::sync_dir(parent(path))?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -40,11 +34,11 @@ pub fn new_run(state: &Path) -> Result<PathBuf> {
     private_directory(state)?;
     let runs = state.join("runs");
     private_directory(&runs)?;
-    let runs = fs::canonicalize(runs)?;
+    let runs = crate::platform::canonicalize(&runs)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = runs.join(format!("{timestamp}-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    File::open(&runs)?.sync_all()?;
+    crate::platform::create_private_dir(&path)?;
+    crate::platform::sync_dir(&runs)?;
     Ok(path)
 }
 
@@ -92,7 +86,7 @@ pub fn prune_runs(state: &Path) -> Result<Pruned> {
         let Some(process) = name.to_str().and_then(run_process) else {
             continue;
         };
-        if entry.file_type()?.is_dir() && !Path::new(&format!("/proc/{process}")).exists() {
+        if entry.file_type()?.is_dir() && !crate::platform::process_alive(process) {
             candidates.push(entry.path());
         }
     }
@@ -130,7 +124,7 @@ pub fn prune_runs(state: &Path) -> Result<Pruned> {
         pruned.bytes += bytes;
     }
     if pruned != Pruned::default() {
-        File::open(&runs)?.sync_all()?;
+        crate::platform::sync_dir(&runs)?;
     }
     Ok(pruned)
 }
@@ -231,7 +225,7 @@ fn journal_references(state: &Path) -> Result<[References; 2]> {
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    crate::platform::create_private_dir(&scratch)?;
     let read = journals.iter().enumerate().try_for_each(|(n, journal)| {
         let named =
             crate::engine::state::journal::run_references(journal, &scratch.join(n.to_string()))
@@ -296,7 +290,7 @@ pub fn journal_path(state: &Path, device: &[u8; 32], library: &[u8; 32]) -> Resu
         .join(crate::engine::state::current::hex(device))
         .join(crate::engine::state::current::hex(library));
     private_directory(&parent)?;
-    Ok(fs::canonicalize(parent)?.join("journal"))
+    Ok(crate::platform::canonicalize(&parent)?.join("journal"))
 }
 
 fn parent(path: &Path) -> &Path {

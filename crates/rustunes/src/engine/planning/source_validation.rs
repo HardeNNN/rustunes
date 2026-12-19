@@ -5,7 +5,6 @@
 use std::{
     fs,
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
@@ -427,14 +426,7 @@ fn inspect_inner(path: &Path, decode: bool, report: &mut Report) -> Result<()> {
     }
     let after = fs::symlink_metadata(path)?;
     ensure!(
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-            && after.file_type().is_file(),
+        crate::platform::same_file(&before, &after),
         "source changed during validation"
     );
     Ok(())
@@ -533,7 +525,7 @@ fn check_tags(source: &metadata::Metadata, report: &mut Report) {
 /// Run FFmpeg directly, never through a shell. Input has already passed the
 /// self-contained single-track check. Bound runtime and captured diagnostics.
 fn decode_audio(path: &Path, deadline: Duration) -> Result<()> {
-    let absolute = fs::canonicalize(path)?;
+    let absolute = crate::platform::canonicalize(path)?;
     let mut child = Command::new("ffmpeg")
         .args([
             "-nostdin",
