@@ -283,8 +283,7 @@ async fn capture(
 /// Copy a complete snapshot directory into a new private one, files keeping
 /// their modes, everything synchronized.
 fn copy_snapshot(from: &Path, to: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(to)?;
+    crate::platform::create_private_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -293,11 +292,13 @@ fn copy_snapshot(from: &Path, to: &Path) -> Result<()> {
             copy_snapshot(&entry.path(), &target)?;
         } else {
             ensure!(kind.is_file(), "snapshot holds a non-regular file");
-            fs::copy(entry.path(), &target)?;
-            fs::File::open(&target)?.sync_all()?;
+            if fs::hard_link(entry.path(), &target).is_err() {
+                fs::copy(entry.path(), &target)?;
+                crate::platform::sync_file(&target)?;
+            }
         }
     }
-    fs::File::open(to)?.sync_all()?;
+    crate::platform::sync_dir(to)?;
     Ok(())
 }
 

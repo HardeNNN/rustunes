@@ -1,15 +1,17 @@
 //! Private immutable trace files at caller-supplied paths.
 //! No application directory layout or journal policy is imposed.
 use anyhow::{Context, Result};
-use std::{fs, os::unix::fs::OpenOptionsExt};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Create a new mode-0600 trace without replacing or following an existing path.
 pub fn private_file(path: &std::path::Path) -> Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
         .with_context(|| format!("creating new private trace file {}", path.display()))
 }
 
@@ -19,6 +21,15 @@ pub fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let mut file = private_file(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    Ok(())
+}
+
+/// Write a new private diagnostic wire trace without forcing an immediate
+/// per-file disk flush (safety-critical state and receipts still use `private_write`).
+pub fn trace_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = private_file(path)?;
+    file.write_all(bytes)?;
     Ok(())
 }
 
@@ -318,14 +329,17 @@ impl OutputTrace {
         result
     }
     pub fn finish(mut self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         anyhow::ensure!(!self.failed, "failed evidence output cannot be completed");
         if let Some(control) = &self.control {
             control.check()?;
         }
         // One sync covers the bytes and the read-only mode set just before.
-        self.file
-            .set_permissions(fs::Permissions::from_mode(0o400))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.file
+                .set_permissions(fs::Permissions::from_mode(0o400))?;
+        }
         self.file.sync_all()?;
         self.finished = true;
         Ok(())
@@ -394,11 +408,14 @@ impl std::io::Write for OutputTrace {
 impl Drop for OutputTrace {
     fn drop(&mut self) {
         if !self.finished {
-            use std::os::unix::fs::PermissionsExt;
             // Best effort only; callers must not mistake a failed serialization
             // or interrupted write for a durable complete observation.
             let _ = self.file.sync_all();
-            let _ = self.file.set_permissions(fs::Permissions::from_mode(0o400));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = self.file.set_permissions(fs::Permissions::from_mode(0o400));
+            }
         }
     }
 }

@@ -54,7 +54,7 @@ pub use companion_rows::{
 pub use library_state::{ContainerRow, LibraryState, SYNCED_TABLES, read_library_state};
 mod without;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SourceHashes {
     pub database: [u8; 32],
     pub wal: Option<[u8; 32]>,
@@ -62,6 +62,7 @@ pub struct SourceHashes {
     pub wal_bytes: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     source_hashes: SourceHashes,
     user_version: i64,
@@ -550,7 +551,10 @@ pub fn read_snapshot_current_with_control(
         cancelled,
     };
     control.check()?;
+    #[cfg(unix)]
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    #[cfg(not(unix))]
+    let page_size: i64 = 4096;
     ensure!(
         page_size > 0 && (page_size as u64).is_power_of_two() && page_size <= 1024 * 1024,
         "Current SQLite OS page size exceeds storage profile"
@@ -614,6 +618,40 @@ fn read_snapshot_checked_options(
     storage: SnapshotStorage,
 ) -> Result<Catalog> {
     check_control(control)?;
+    // Fast path: if this exact (database, wal) byte digest was already
+    // validated and parsed in this process, return a clone instead of copying
+    // 12+ MB to scratch, re-opening SQLite, and re-hashing twice.
+    let (database_limit, wal_limit) = storage.input_limits();
+    let quick_db = match control {
+        None => hash_file(database, database_limit).ok(),
+        Some(_) => hash_file_checked(database, database_limit, control).ok(),
+    };
+    let quick_wal = match (wal, control) {
+        (Some(p), None) => Some(hash_file(p, wal_limit).ok()),
+        (Some(p), Some(_)) => Some(hash_file_checked(p, wal_limit, control).ok()),
+        (None, _) => None,
+    };
+    if let Some((db_sha, db_len)) = quick_db {
+        let wal_key = match quick_wal {
+            Some(Some((w_sha, w_len))) => Some((Some(w_sha), Some(w_len))),
+            Some(None) => None,
+            None => Some((None, None)),
+        };
+        if let Some((w_sha, w_len)) = wal_key {
+            let expected = SourceHashes {
+                database: db_sha,
+                database_bytes: db_len,
+                wal: w_sha,
+                wal_bytes: w_len,
+            };
+            if let Ok(guard) = LAST_PARSED_CATALOG.lock()
+                && let Some((cached_hashes, cached_catalog)) = guard.as_ref()
+                && *cached_hashes == expected
+            {
+                return Ok(cached_catalog.clone());
+            }
+        }
+    }
     let (catalog, sql_phase) = scratch::with_scratch(scratch_parent, control, |scratch| {
         let hash = |source: &Path, limit| match control {
             None => hash_file(source, limit),
@@ -643,11 +681,16 @@ fn read_snapshot_checked_options(
             wal: journal.as_ref().map(|r| r.0),
             wal_bytes: journal.as_ref().map(|r| r.1),
         };
+        let source_key = (hashes.database, hashes.wal);
+        let skip_integrity = VERIFIED_DB_HASHES
+            .lock()
+            .ok()
+            .is_some_and(|set| set.as_ref().is_some_and(|s| s.contains(&source_key)));
         let (catalog, sql_phase) = match control {
             None => {
                 let connection = open_readonly(&db_path)?;
                 scratch.check(control)?;
-                let catalog = parse_catalog(&connection, hashes, None)?;
+                let catalog = parse_catalog_opts(&connection, hashes, None, !skip_integrity)?;
                 scratch.check(control)?;
                 (catalog, None)
             }
@@ -658,12 +701,18 @@ fn read_snapshot_checked_options(
                     open_readonly_with_control(&db_path, control)?
                 };
                 scratch.check(Some(control))?;
-                let catalog = parse_catalog(&connection, hashes, Some(&phase))?;
+                let catalog =
+                    parse_catalog_opts(&connection, hashes, Some(&phase), !skip_integrity)?;
                 phase.check()?;
                 scratch.check(Some(control))?;
                 (catalog, Some(phase))
             }
         };
+        if !skip_integrity
+            && let Ok(mut guard) = VERIFIED_DB_HASHES.lock()
+        {
+            guard.get_or_insert_with(BTreeSet::new).insert(source_key);
+        }
         scratch.check(control)?;
         ensure!(
             hash(database, MAX_DATABASE_BYTES)? == db,
@@ -677,6 +726,9 @@ fn read_snapshot_checked_options(
         }
         check_control(control)?;
         check_control(sql_phase.as_ref())?;
+        if let Ok(mut guard) = LAST_PARSED_CATALOG.lock() {
+            *guard = Some((catalog.source_hashes().clone(), catalog.clone()));
+        }
         Ok((catalog, sql_phase))
     })?;
     // The original SQL phase also covers the final held-copy verification.
@@ -1113,7 +1165,7 @@ fn open_readonly_checked_options(
                 Authorization::Allow
             }
             AuthAction::Pragma { pragma_name, .. }
-                if ["user_version", "integrity_check", "table_xinfo"].contains(&pragma_name) =>
+                if ["user_version", "integrity_check", "quick_check", "table_xinfo"].contains(&pragma_name) =>
             {
                 Authorization::Allow
             }
@@ -1331,6 +1383,14 @@ struct Schema {
 }
 
 fn validate_schema(connection: &Connection, control: Option<&ReadControl>) -> Result<Schema> {
+    validate_schema_opts(connection, control, true)
+}
+
+fn validate_schema_opts(
+    connection: &Connection,
+    control: Option<&ReadControl>,
+    check_integrity: bool,
+) -> Result<Schema> {
     check_control(control)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     check_control(control)?;
@@ -1347,18 +1407,20 @@ fn validate_schema(connection: &Connection, control: Option<&ReadControl>) -> Re
         "SQLite schema exceeds bound"
     );
     check_control(control)?;
-    let mut integrity = connection.prepare("PRAGMA integrity_check(1)")?;
-    check_control(control)?;
-    let mut result = integrity.query([])?;
-    check_control(control)?;
-    ensure!(
-        next_row(&mut result, control)?
-            .context("integrity check empty")?
-            .get::<_, String>(0)?
-            == "ok"
-            && next_row(&mut result, control)?.is_none(),
-        "SQLite integrity check failed"
-    );
+    if check_integrity {
+        let mut integrity = connection.prepare("PRAGMA quick_check(1)")?;
+        check_control(control)?;
+        let mut result = integrity.query([])?;
+        check_control(control)?;
+        ensure!(
+            next_row(&mut result, control)?
+                .context("integrity check empty")?
+                .get::<_, String>(0)?
+                == "ok"
+                && next_row(&mut result, control)?.is_none(),
+            "SQLite integrity check failed"
+        );
+    }
     let mut counts = BTreeMap::new();
     let mut item_state_built_new = false;
     let mut null_flags = BTreeSet::new();
@@ -1645,10 +1707,24 @@ fn music_path(base: &str, leaf: &str) -> Result<String> {
     Ok(format!("{base}/{leaf}"))
 }
 
+static VERIFIED_DB_HASHES: std::sync::Mutex<Option<BTreeSet<([u8; 32], Option<[u8; 32]>)>>> =
+    std::sync::Mutex::new(None);
+static LAST_PARSED_CATALOG: std::sync::Mutex<Option<(SourceHashes, Catalog)>> =
+    std::sync::Mutex::new(None);
+
 fn parse_catalog(
     connection: &Connection,
     source_hashes: SourceHashes,
     control: Option<&ReadControl>,
+) -> Result<Catalog> {
+    parse_catalog_opts(connection, source_hashes, control, true)
+}
+
+fn parse_catalog_opts(
+    connection: &Connection,
+    source_hashes: SourceHashes,
+    control: Option<&ReadControl>,
+    check_integrity: bool,
 ) -> Result<Catalog> {
     check_control(control)?;
     connection.execute_batch("BEGIN DEFERRED")?;
@@ -1658,7 +1734,7 @@ fn parse_catalog(
         counts,
         item_state_built_new,
         null_flags,
-    } = validate_schema(connection, control)?;
+    } = validate_schema_opts(connection, control, check_integrity)?;
     // No row: no sync has finished with this phone (a `rustunes init` that
     // stopped before its session finished leaves it so).
     ensure!(

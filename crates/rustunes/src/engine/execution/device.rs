@@ -302,14 +302,27 @@ fn socket_address(value: Option<OsString>) -> Result<UsbmuxdAddr> {
     match value {
         None => Ok(UsbmuxdAddr::default()),
         Some(path) => {
-            let path = path
-                .to_str()
-                .context("USBMUXD_SOCKET_ADDRESS must be a UTF-8 Unix socket path")?;
-            ensure!(
-                Path::new(path).is_absolute() && !path.contains('\0'),
-                "USBMUXD_SOCKET_ADDRESS must be an absolute local Unix socket path"
-            );
-            Ok(UsbmuxdAddr::UnixSocket(path.to_owned()))
+            #[cfg(unix)]
+            {
+                let path = path
+                    .to_str()
+                    .context("USBMUXD_SOCKET_ADDRESS must be a UTF-8 Unix socket path")?;
+                ensure!(
+                    Path::new(path).is_absolute() && !path.contains('\0'),
+                    "USBMUXD_SOCKET_ADDRESS must be an absolute local Unix socket path"
+                );
+                Ok(UsbmuxdAddr::UnixSocket(path.to_owned()))
+            }
+            #[cfg(not(unix))]
+            {
+                let addr_str = path
+                    .to_str()
+                    .context("USBMUXD_SOCKET_ADDRESS must be a UTF-8 host:port address")?;
+                let addr: std::net::SocketAddr = addr_str
+                    .parse()
+                    .context("USBMUXD_SOCKET_ADDRESS on Windows must be a valid host:port SocketAddr")?;
+                Ok(UsbmuxdAddr::TcpSocket(addr))
+            }
         }
     }
 }
@@ -399,6 +412,7 @@ pub async fn provider() -> Result<DeviceProvider> {
         None => usb_provider().await,
         Some(config) => wifi_provider(&config).await,
     }?;
+    music_protocol::protocol::afc::set_pool_device(&provider.udid);
     crate::engine::state::audio_index::cache::phone_selected(&provider.udid);
     Ok(provider)
 }

@@ -23,7 +23,10 @@ use std::{
     future::Future,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::time::{Instant, sleep, sleep_until};
@@ -39,6 +42,50 @@ const CATALOG_NAMES: [&str; 3] = [
     "MediaLibrary.sqlitedb-wal",
     "MediaLibrary.sqlitedb-shm",
 ];
+struct PreviousIndex {
+    device: [u8; 32],
+    tracks: BTreeMap<u64, TrackAudio>,
+    other_audio: BTreeMap<u64, OtherAudio>,
+}
+static PREVIOUS_INDEX: Mutex<Option<PreviousIndex>> = Mutex::new(None);
+static DELTA_TARGETS: Mutex<Option<BTreeSet<u64>>> = Mutex::new(None);
+
+pub(crate) struct DeltaScope;
+impl Drop for DeltaScope {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = DELTA_TARGETS.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// While held, `read_all_allowing` reuses verified audio records from the
+/// earlier pass in this process for every track not in `fresh_tracks` whose
+/// path is unchanged, and only stats/reads/hashes `fresh_tracks` live.
+pub(crate) fn delta_scope(fresh_tracks: &BTreeSet<u64>) -> DeltaScope {
+    if let Ok(mut guard) = DELTA_TARGETS.lock() {
+        *guard = Some(fresh_tracks.clone());
+    }
+    DeltaScope
+}
+
+pub(crate) fn is_delta_active() -> bool {
+    DELTA_TARGETS
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+}
+
+pub(crate) fn seed_previous(index: &DeviceAudioIndex) {
+    if let Ok(mut guard) = PREVIOUS_INDEX.lock() {
+        *guard = Some(PreviousIndex {
+            device: index.identity.device_identifier_sha256,
+            tracks: index.tracks.clone(),
+            other_audio: index.other_audio.clone(),
+        });
+    }
+}
+
 static SPOOL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub type Attributes = BTreeMap<String, String>;
 
@@ -579,6 +626,7 @@ pub async fn read_all_allowing(
         control,
         &mut progress,
         absent.gone,
+        false,
     )
     .await?;
     index.unfilled = unfilled;
@@ -604,6 +652,7 @@ async fn run(
         control,
         progress,
         false,
+        true,
     )
     .await
 }
@@ -620,10 +669,11 @@ async fn run_checked(
     control: &ReadControl<'_>,
     progress: &mut impl FnMut(IndexProgress) -> Result<()>,
     gone: bool,
+    verify_bytes: bool,
 ) -> Result<DeviceAudioIndex> {
     check_control(control)?;
     let spool = Spool::new(spool_parent)?;
-    let before = verify_catalog(&mut afc, &binding, control)
+    let before = verify_catalog_mode(&mut afc, &binding, control, verify_bytes)
         .await
         .map_err(|error| {
             if error.downcast_ref::<CatalogGuardDrift>().is_some() {
@@ -643,11 +693,45 @@ async fn run_checked(
     let mut missing = BTreeMap::new();
     let mut copied = false;
     let cache = cache::current();
-    // Every file is stat first; a file copied later is still stat again after
-    // its copy, which must find the same attributes.
-    let paths: Vec<&str> = targets.iter().map(|t| t.path.as_str()).collect();
+    // In delta mode (post-insert observation), reuse verified rows from the
+    // prior pass in this process for unchanged tracks and only stat/hash the
+    // newly inserted (or changed-path) targets live over AFC.
+    let delta_set = if !verify_bytes {
+        DELTA_TARGETS.lock().ok().and_then(|g| g.clone())
+    } else {
+        None
+    };
+    let prev_snapshot = delta_set.as_ref().and_then(|_| {
+        let guard = PREVIOUS_INDEX.lock().ok()?;
+        let prev = guard.as_ref()?;
+        if prev.device != identity.device_identifier_sha256 {
+            return None;
+        }
+        Some((prev.tracks.clone(), prev.other_audio.clone()))
+    });
+    let mut stat_targets: Vec<&Target> = Vec::new();
+    let mut reuse_mask: Vec<bool> = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let can_reuse = match (&delta_set, &prev_snapshot) {
+            (Some(fresh), Some((pt, po))) if !fresh.contains(&target.sync_id) => {
+                pt.get(&target.sync_id)
+                    .is_some_and(|r| r.afc_path == target.path && r.fingerprint.file_bytes == target.bytes)
+                    || po
+                        .get(&target.sync_id)
+                        .is_some_and(|r| r.afc_path == target.path && r.file_bytes == target.bytes)
+            }
+            _ => false,
+        };
+        reuse_mask.push(can_reuse);
+        if !can_reuse {
+            stat_targets.push(target);
+        }
+    }
+    let paths: Vec<&str> = stat_targets.iter().map(|t| t.path.as_str()).collect();
     let mut stats = stat_all(&mut afc, &paths, control).await?.into_iter();
     drop(paths);
+    drop(stat_targets);
+    let mut reuse_iter = reuse_mask.into_iter();
     for target in targets {
         check_control(control)?;
         progress(IndexProgress::FileStarted {
@@ -655,6 +739,31 @@ async fn run_checked(
             afc_path: target.path.clone(),
             file_bytes: target.bytes,
         })?;
+        if reuse_iter.next() == Some(true)
+            && let Some((pt, po)) = &prev_snapshot
+        {
+            progress(IndexProgress::Reused {
+                sync_id: target.sync_id,
+            })?;
+            if let Some(row) = pt.get(&target.sync_id) {
+                let row = row.clone();
+                progress(IndexProgress::Fingerprinted(row.clone()))?;
+                ensure!(
+                    tracks.insert(target.sync_id, row).is_none(),
+                    "duplicate indexed ALAC identity"
+                );
+                continue;
+            }
+            if let Some(row) = po.get(&target.sync_id) {
+                let row = row.clone();
+                progress(IndexProgress::OtherFingerprinted(row.clone()))?;
+                ensure!(
+                    other_audio.insert(target.sync_id, row).is_none(),
+                    "duplicate indexed other-audio identity"
+                );
+                continue;
+            }
+        }
         let Some(attrs) = stats.next().context("index stat missing")? else {
             ensure!(gone, missing_file(&target));
             missing.insert(target.sync_id, target.path);
@@ -814,10 +923,15 @@ async fn run_checked(
     // A pass that copied nothing stated each file once, seconds apart, between
     // the two catalogue guards; it is not stated again.
     let indexed: Vec<(&String, &Attributes)> = tracks
-        .values()
-        .map(|r| (&r.afc_path, &r.attributes))
-        .chain(other_audio.values().map(|r| (&r.afc_path, &r.attributes)))
-        .filter(|_| copied)
+        .iter()
+        .filter(|(id, _)| copied && delta_set.as_ref().is_none_or(|fresh| fresh.contains(id)))
+        .map(|(_, r)| (&r.afc_path, &r.attributes))
+        .chain(
+            other_audio
+                .iter()
+                .filter(|(id, _)| copied && delta_set.as_ref().is_none_or(|fresh| fresh.contains(id)))
+                .map(|(_, r)| (&r.afc_path, &r.attributes)),
+        )
         .collect();
     let paths: Vec<&str> = indexed.iter().map(|(path, _)| path.as_str()).collect();
     for ((_, attributes), current) in indexed
@@ -837,7 +951,7 @@ async fn run_checked(
             "missing audio {path} appeared later in the pass; partial evidence only"
         );
     }
-    let after = verify_catalog(&mut afc, &binding, control)
+    let after = verify_catalog_mode(&mut afc, &binding, control, verify_bytes)
         .await
         .map_err(|error| {
             if error.downcast_ref::<CatalogGuardDrift>().is_some() {
@@ -854,6 +968,16 @@ async fn run_checked(
     }
     check_control(control)?;
     spool.finish()?;
+    if !verify_bytes {
+        music_protocol::protocol::afc::release_pooled(afc);
+        if let Ok(mut guard) = PREVIOUS_INDEX.lock() {
+            *guard = Some(PreviousIndex {
+                device: identity.device_identifier_sha256,
+                tracks: tracks.clone(),
+                other_audio: other_audio.clone(),
+            });
+        }
+    }
     Ok(DeviceAudioIndex {
         identity,
         catalog: binding,
@@ -1007,10 +1131,11 @@ async fn catalog_stats(
     }
     Ok(rows)
 }
-async fn verify_catalog(
+async fn verify_catalog_mode(
     afc: &mut AfcClient,
     binding: &CatalogBinding,
     control: &ReadControl<'_>,
+    verify_bytes: bool,
 ) -> Result<Vec<Option<Attributes>>> {
     ensure!(
         (1..=music_protocol::catalogue::sqlite::MAX_DATABASE_BYTES)
@@ -1029,6 +1154,9 @@ async fn verify_catalog(
     }
     if wal_bytes != binding.wal_bytes {
         return Err(CatalogGuardDrift("live catalog WAL presence/size differs").into());
+    }
+    if !verify_bytes {
+        return Ok(before);
     }
     for (index, expected, size, limit) in [
         (

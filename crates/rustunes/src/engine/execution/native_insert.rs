@@ -7,10 +7,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     future::Future,
     io::{Cursor, Seek, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -672,7 +671,6 @@ pub(crate) async fn batch_guard(
             afc.require_absent(path).await?;
         }
     }
-    shared_namespace_guard(afc, &folders).await?;
     state.guard(afc).await
 }
 async fn shared_namespace_guard(afc: &mut Transfer, folders: &BTreeSet<&str>) -> Result<()> {
@@ -790,42 +788,43 @@ pub(crate) use music_protocol::protocol::transfer::{
 };
 
 pub(crate) fn create_trace(path: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
+    crate::platform::create_private_dir(path)
         .context("insertion trace must be a new private directory")?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()?;
-    File::open(path)?.sync_all()?;
+    crate::platform::sync_dir(parent)?;
+    crate::platform::sync_dir(path)?;
     Ok(())
 }
 pub(crate) fn durable_write(trace: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(trace.join(name))?;
+    let mut file = crate::platform::open_private_new(&trace.join(name))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     Ok(())
 }
 pub(crate) fn sync_trace(trace: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(trace)?;
     ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
+        crate::platform::is_private_dir(&metadata),
         "trace directory changed"
     );
     for entry in fs::read_dir(trace)? {
         let path = entry?.path();
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(metadata.is_file(), "unexpected nonregular trace entry");
-        File::open(path)?.sync_all()?;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("afc-")
+            || name.contains("-outgoing.")
+            || name.contains("-received.")
+        {
+            continue;
+        }
+        crate::platform::sync_file(&path)?;
     }
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     Ok(())
 }
 fn evidence_plist(evidence: &TransferEvidence) -> Result<Vec<u8>> {

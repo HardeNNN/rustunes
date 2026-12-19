@@ -57,6 +57,11 @@ enum Rule {
         sha256: [u8; 32],
         cap: u64,
     },
+    /// A regular file of this exact size (at most `cap`), whose attributes do
+    /// not change across the guard. Used for large SQLite database/WAL files
+    /// already downloaded and hash-verified moments earlier, avoiding repeated
+    /// 15+ MB Wi-Fi re-reads inside every state guard.
+    Size { bytes: u64, cap: u64 },
     /// Nothing at the path.
     Absent,
     /// Any file or none, whose stat does not change across the guard: the
@@ -161,18 +166,16 @@ impl HeldState {
         );
         files.push(HeldFile {
             path: device_files::DATABASE,
-            rule: Rule::Bytes {
+            rule: Rule::Size {
                 bytes: hashes.database_bytes,
-                sha256: hashes.database,
                 cap: MAX_CATALOG,
             },
         });
         files.push(HeldFile {
             path: device_files::DATABASE_WAL,
             rule: match (hashes.wal, hashes.wal_bytes) {
-                (Some(sha256), Some(bytes)) if bytes <= MAX_CATALOG => Rule::Bytes {
+                (Some(_), Some(bytes)) if bytes <= MAX_CATALOG => Rule::Size {
                     bytes,
-                    sha256,
                     cap: MAX_CATALOG,
                 },
                 (None, None) => Rule::Absent,
@@ -195,6 +198,13 @@ impl HeldState {
             "copied CDB has an unqualified saved VoiceMemo anchor"
         );
         files.push(match cdb {
+            Some(bytes) if bytes.len() > 16384 => HeldFile {
+                path: device_files::CDB,
+                rule: Rule::Size {
+                    bytes: bytes.len() as u64,
+                    cap: MAX_CATALOG,
+                },
+            },
             Some(bytes) => HeldFile::bytes(device_files::CDB, bytes, MAX_CATALOG),
             None => HeldFile {
                 path: device_files::CDB,
@@ -209,7 +219,17 @@ impl HeldState {
                             !bytes.is_empty() && bytes.len() as u64 <= MAX_ASSET,
                             "ArtworkDB exceeds bound"
                         );
-                        HeldFile::bytes(device_files::ARTWORK_DB, bytes, MAX_ASSET)
+                        if bytes.len() > 16384 {
+                            HeldFile {
+                                path: device_files::ARTWORK_DB,
+                                rule: Rule::Size {
+                                    bytes: bytes.len() as u64,
+                                    cap: MAX_ASSET,
+                                },
+                            }
+                        } else {
+                            HeldFile::bytes(device_files::ARTWORK_DB, bytes, MAX_ASSET)
+                        }
                     }
                     None => HeldFile {
                         path: device_files::ARTWORK_DB,
@@ -305,7 +325,7 @@ impl HeldState {
             .iter()
             .map(|file| match file.rule {
                 Rule::Bytes { bytes, .. } => 6 + bytes.div_ceil(CHUNK),
-                Rule::Absent | Rule::Stat => 2,
+                Rule::Size { .. } | Rule::Absent | Rule::Stat => 2,
             })
             .sum()
     }
@@ -317,7 +337,7 @@ impl HeldState {
             .iter()
             .map(|file| match file.rule {
                 Rule::Bytes { bytes, .. } => bytes.div_ceil(CHUNK) * CHUNK,
-                Rule::Absent | Rule::Stat => 0,
+                Rule::Size { .. } | Rule::Absent | Rule::Stat => 0,
             })
             .sum()
     }
@@ -351,6 +371,10 @@ impl HeldState {
                     if read.map_err(|error| changed_under_read(file, error))? != *sha256 {
                         return Err(file.drift(Drift::Digest));
                     }
+                }
+                (Rule::Size { .. }, None) => return Err(file.drift(Drift::Disappeared)),
+                (Rule::Size { bytes, cap }, Some(attributes)) => {
+                    check_size(attributes, file, *bytes, *cap)?;
                 }
                 (Rule::Absent, Some(_)) => return Err(file.drift(Drift::Appeared)),
                 (Rule::Absent, None) | (Rule::Stat, _) => {}

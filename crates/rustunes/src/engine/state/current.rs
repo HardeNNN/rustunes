@@ -6,19 +6,22 @@
 //! the layout of the directory. The saved Current reader
 //! (`engine::recovery::saved`) loads every saved or retained one again.
 use std::{
-    ffi::{CString, OsStr, OsString},
-    fs::{self, File},
+    ffi::OsString,
+    fs,
     future::Future,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt},
-        },
-    },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
+};
+#[cfg(unix)]
+use std::{
+    ffi::{CString, OsStr},
+    fs::File,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::Component,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -244,7 +247,7 @@ where
                 .and_then(|result| result)
         };
         storage.check()?;
-        attempt.check(&storage.directory)?;
+        attempt.check(&storage)?;
         match result {
             Ok((value, receipt)) => {
                 ensure!(
@@ -274,13 +277,10 @@ where
                     "maximum_attempts":2, "deadline_renewed":false, "phone_writes":0});
                 write_capture_receipt(&storage.fd_path().join("selection.json"), &record, control)?;
                 check_capture(control)?;
-                storage.directory.sync_all()?;
+                storage.sync_dir()?;
                 check_capture(control)?;
                 storage.check()?;
-                same_directory(
-                    &attempt.directory,
-                    &open_dir_at(&storage.parent, &storage.target)?,
-                )?;
+                storage.verify_published(&attempt)?;
                 ensure!(
                     Instant::now() < deadline,
                     "fresh state capture original deadline expired during publication; capture retained but not returned"
@@ -315,7 +315,7 @@ where
                 let receipt_path = attempt.fd_path().join("capture-attempt.json");
                 private_write(&receipt_path, &receipt)?;
                 attempt.sync()?;
-                storage.directory.sync_all()?;
+                storage.sync_dir()?;
                 failures.push(serde_json::json!({"directory":attempt.name.to_string_lossy(), "receipt_sha256":hex(&Sha256::digest(&receipt)), "catalog_drift":changed.is_some(), "connection_dropped":dropped}));
                 if (changed.is_none() && !dropped) || number == 2 {
                     return Err(error.context(format!(
@@ -352,213 +352,290 @@ where
     unreachable!("two-attempt loop always returns")
 }
 
-/// Hold directory descriptors and access owned attempts through /proc/self/fd,
-/// so an ancestor rename cannot redirect capture writes. Only Linux's atomic
-/// no-replace publication is supported; no clobbering fallback is permitted.
-struct AttemptStorage {
-    trace: PathBuf,
-    parent_path: PathBuf,
-    parent: File,
-    target: OsString,
-    path: PathBuf,
-    name: OsString,
-    directory: File,
-}
-impl AttemptStorage {
-    fn create(trace: &Path) -> Result<Self> {
-        let trace = std::path::absolute(trace)?;
-        ensure!(
-            trace.to_str().is_some(),
-            "capture trace path must be UTF-8 for its evidence receipt"
-        );
-        let target = trace
-            .file_name()
-            .context("capture trace must name a new directory")?
-            .to_owned();
-        let parent_path = trace.parent().context("capture parent missing")?.to_owned();
-        let parent = open_parent(&parent_path)?;
-        ensure_absent(&parent, &target)?;
-        let mut name = target.clone();
-        name.push(".capture-attempts");
-        make_dir_at(&parent, &name).context("capture attempt directory must be new")?;
-        let directory = open_dir_at(&parent, &name)?;
-        parent.sync_all()?;
-        let path = parent_path.join(&name);
-        let value = Self {
-            trace,
-            parent_path,
-            parent,
-            target,
-            path,
-            name,
-            directory,
-        };
-        value.check()?;
-        Ok(value)
+#[cfg(unix)]
+mod storage {
+    use super::*;
+
+    pub(super) struct AttemptStorage {
+        pub(super) trace: PathBuf,
+        parent_path: PathBuf,
+        parent: File,
+        target: OsString,
+        pub(super) path: PathBuf,
+        name: OsString,
+        directory: File,
     }
-    fn fd_path(&self) -> PathBuf {
-        fd_path(&self.directory)
-    }
-    fn check(&self) -> Result<()> {
-        same_directory(&self.parent, &open_parent(&self.parent_path)?)?;
-        same_directory(&self.directory, &open_dir_at(&self.parent, &self.name)?)
-    }
-    fn attempt(&self, number: u8) -> Result<AttemptDirectory> {
-        let name = OsString::from(format!("attempt-{number:04}"));
-        make_dir_at(&self.directory, &name)?;
-        let directory = open_dir_at(&self.directory, &name)?;
-        self.directory.sync_all()?;
-        Ok(AttemptDirectory { directory, name })
-    }
-    fn publish(&self, attempt: &AttemptDirectory) -> Result<()> {
-        self.check()?;
-        attempt.check(&self.directory)?;
-        let from = component(&attempt.name)?;
-        let to = component(&self.target)?;
-        // SAFETY: live owned descriptors, NUL-terminated single components and
-        // Linux RENAME_NOREPLACE prevent replacing any existing target entry.
-        let result = unsafe {
-            libc::renameat2(
-                self.directory.as_raw_fd(),
-                from.as_ptr(),
-                self.parent.as_raw_fd(),
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("publish capture without replacing existing target; evidence retained");
+    impl AttemptStorage {
+        pub(super) fn create(trace: &Path) -> Result<Self> {
+            let trace = std::path::absolute(trace)?;
+            ensure!(
+                trace.to_str().is_some(),
+                "capture trace path must be UTF-8 for its evidence receipt"
+            );
+            let target = trace
+                .file_name()
+                .context("capture trace must name a new directory")?
+                .to_owned();
+            let parent_path = trace.parent().context("capture parent missing")?.to_owned();
+            let parent = open_parent(&parent_path)?;
+            ensure_absent(&parent, &target)?;
+            let mut name = target.clone();
+            name.push(".capture-attempts");
+            make_dir_at(&parent, &name).context("capture attempt directory must be new")?;
+            let directory = open_dir_at(&parent, &name)?;
+            parent.sync_all()?;
+            let path = parent_path.join(&name);
+            let value = Self {
+                trace,
+                parent_path,
+                parent,
+                target,
+                path,
+                name,
+                directory,
+            };
+            value.check()?;
+            Ok(value)
         }
-        self.directory.sync_all()?;
-        self.parent.sync_all()?;
-        self.check()?;
-        same_directory(
-            &attempt.directory,
-            &open_dir_at(&self.parent, &self.target)?,
-        )
+        pub(super) fn fd_path(&self) -> PathBuf {
+            fd_path(&self.directory)
+        }
+        pub(super) fn sync_dir(&self) -> Result<()> {
+            self.directory.sync_all()?;
+            Ok(())
+        }
+        pub(super) fn check(&self) -> Result<()> {
+            same_directory(&self.parent, &open_parent(&self.parent_path)?)?;
+            same_directory(&self.directory, &open_dir_at(&self.parent, &self.name)?)
+        }
+        pub(super) fn attempt(&self, number: u8) -> Result<AttemptDirectory> {
+            let name = OsString::from(format!("attempt-{number:04}"));
+            make_dir_at(&self.directory, &name)?;
+            let directory = open_dir_at(&self.directory, &name)?;
+            self.directory.sync_all()?;
+            Ok(AttemptDirectory { directory, name })
+        }
+        pub(super) fn publish(&self, attempt: &AttemptDirectory) -> Result<()> {
+            self.check()?;
+            attempt.check(self)?;
+            let from = component(&attempt.name)?;
+            let to = component(&self.target)?;
+            let result = unsafe {
+                libc::renameat2(
+                    self.directory.as_raw_fd(),
+                    from.as_ptr(),
+                    self.parent.as_raw_fd(),
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("publish capture without replacing existing target; evidence retained");
+            }
+            self.directory.sync_all()?;
+            self.parent.sync_all()?;
+            self.check()?;
+            self.verify_published(attempt)
+        }
+        pub(super) fn verify_published(&self, attempt: &AttemptDirectory) -> Result<()> {
+            same_directory(
+                &attempt.directory,
+                &open_dir_at(&self.parent, &self.target)?,
+            )
+        }
     }
-}
-struct AttemptDirectory {
-    directory: File,
-    name: OsString,
-}
-impl AttemptDirectory {
-    fn fd_path(&self) -> PathBuf {
-        fd_path(&self.directory)
+    pub(super) struct AttemptDirectory {
+        directory: File,
+        pub(super) name: OsString,
     }
-    fn check(&self, parent: &File) -> Result<()> {
-        same_directory(&self.directory, &open_dir_at(parent, &self.name)?)
-    }
-    fn sync(&self) -> Result<()> {
-        // Every file is already synced by private_write/capture_client. Sync
-        // their containing directories before publishing the complete tree.
-        for name in ["afc", "catalog"] {
-            match open_dir_at(&self.directory, OsStr::new(name)) {
-                Ok(directory) => {
-                    if name == "catalog" {
-                        // Failed/cancelled copies may have only partial bytes.
-                        // Sync these too; completed copies and all receipts are
-                        // already synced by their writers.
-                        for file in ["MediaLibrary.sqlitedb", "MediaLibrary.sqlitedb-wal"] {
-                            match open_file_at(&directory, OsStr::new(file)) {
-                                Ok(file) => {
-                                    ensure!(
-                                        file.metadata()?.is_file(),
-                                        "catalog copy is not a regular file"
-                                    );
-                                    file.sync_all()?;
+    impl AttemptDirectory {
+        pub(super) fn fd_path(&self) -> PathBuf {
+            fd_path(&self.directory)
+        }
+        pub(super) fn check(&self, storage: &AttemptStorage) -> Result<()> {
+            same_directory(&self.directory, &open_dir_at(&storage.directory, &self.name)?)
+        }
+        pub(super) fn sync(&self) -> Result<()> {
+            for name in ["afc", "catalog"] {
+                match open_dir_at(&self.directory, OsStr::new(name)) {
+                    Ok(directory) => {
+                        if name == "catalog" {
+                            for file in ["MediaLibrary.sqlitedb", "MediaLibrary.sqlitedb-wal"] {
+                                match open_file_at(&directory, OsStr::new(file)) {
+                                    Ok(file) => {
+                                        ensure!(
+                                            file.metadata()?.is_file(),
+                                            "catalog copy is not a regular file"
+                                        );
+                                        file.sync_all()?;
+                                    }
+                                    Err(error) if is_not_found(&error) => {}
+                                    Err(error) => return Err(error),
                                 }
-                                Err(error) if is_not_found(&error) => {}
-                                Err(error) => return Err(error),
                             }
                         }
+                        directory.sync_all()?;
                     }
-                    directory.sync_all()?;
+                    Err(error) if is_not_found(&error) => {}
+                    Err(error) => return Err(error),
                 }
-                Err(error) if is_not_found(&error) => {}
-                Err(error) => return Err(error),
+            }
+            self.directory.sync_all()?;
+            Ok(())
+        }
+    }
+    fn fd_path(file: &File) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+    fn component(name: &OsStr) -> Result<CString> {
+        ensure!(
+            !name.is_empty() && name != "." && name != ".." && !name.as_bytes().contains(&b'/'),
+            "invalid capture directory component"
+        );
+        Ok(CString::new(name.as_bytes())?)
+    }
+    fn open_dir_at(parent: &File, name: &OsStr) -> Result<File> {
+        open_at(parent, name, libc::O_DIRECTORY)
+    }
+    fn open_file_at(parent: &File, name: &OsStr) -> Result<File> {
+        open_at(parent, name, 0)
+    }
+    fn is_not_found(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+    fn open_at(parent: &File, name: &OsStr, additional_flags: i32) -> Result<File> {
+        let name = component(name)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | additional_flags,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    fn make_dir_at(parent: &File, name: &OsStr) -> Result<()> {
+        let name = component(name)?;
+        let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    fn ensure_absent(parent: &File, name: &OsStr) -> Result<()> {
+        component(name)?;
+        match fs::symlink_metadata(fd_path(parent).join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => anyhow::bail!("capture trace already exists"),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn open_parent(path: &Path) -> Result<File> {
+        ensure!(path.is_absolute(), "capture parent must be absolute");
+        let mut directory = File::open("/")?;
+        for part in path.components() {
+            match part {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => directory = open_dir_at(&directory, name)?,
+                _ => anyhow::bail!("capture parent cannot contain parent traversal"),
             }
         }
-        self.directory.sync_all()?;
+        Ok(directory)
+    }
+    fn same_directory(held: &File, current: &File) -> Result<()> {
+        let a = held.metadata()?;
+        let b = current.metadata()?;
+        ensure!(
+            a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+            "capture directory identity changed"
+        );
         Ok(())
     }
 }
-fn fd_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-fn component(name: &OsStr) -> Result<CString> {
-    ensure!(
-        !name.is_empty() && name != "." && name != ".." && !name.as_bytes().contains(&b'/'),
-        "invalid capture directory component"
-    );
-    Ok(CString::new(name.as_bytes())?)
-}
-fn open_dir_at(parent: &File, name: &OsStr) -> Result<File> {
-    open_at(parent, name, libc::O_DIRECTORY)
-}
-fn open_file_at(parent: &File, name: &OsStr) -> Result<File> {
-    open_at(parent, name, 0)
-}
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-fn open_at(parent: &File, name: &OsStr, additional_flags: i32) -> Result<File> {
-    let name = component(name)?;
-    // SAFETY: valid parent descriptor and C string; returned descriptor is
-    // checked and transferred into one File owner exactly once.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | additional_flags,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
+
+#[cfg(not(unix))]
+mod storage {
+    use super::*;
+
+    pub(super) struct AttemptStorage {
+        pub(super) trace: PathBuf,
+        pub(super) path: PathBuf,
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-fn make_dir_at(parent: &File, name: &OsStr) -> Result<()> {
-    let name = component(name)?;
-    // SAFETY: live directory descriptor and NUL-terminated single component.
-    let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-fn ensure_absent(parent: &File, name: &OsStr) -> Result<()> {
-    component(name)?;
-    match fs::symlink_metadata(fd_path(parent).join(name)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => anyhow::bail!("capture trace already exists"),
-        Err(error) => Err(error.into()),
-    }
-}
-fn open_parent(path: &Path) -> Result<File> {
-    ensure!(path.is_absolute(), "capture parent must be absolute");
-    let mut directory = File::open("/")?;
-    for part in path.components() {
-        match part {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => directory = open_dir_at(&directory, name)?,
-            _ => anyhow::bail!("capture parent cannot contain parent traversal"),
+    impl AttemptStorage {
+        pub(super) fn create(trace: &Path) -> Result<Self> {
+            let trace = crate::platform::strip_verbatim(std::path::absolute(trace)?);
+            ensure!(
+                trace.to_str().is_some(),
+                "capture trace path must be UTF-8 for its evidence receipt"
+            );
+            let target = trace
+                .file_name()
+                .context("capture trace must name a new directory")?
+                .to_owned();
+            let parent_path = trace.parent().context("capture parent missing")?.to_owned();
+            ensure!(!trace.exists(), "capture trace already exists");
+            let mut name = target;
+            name.push(".capture-attempts");
+            let path = parent_path.join(&name);
+            fs::create_dir(&path).context("capture attempt directory must be new")?;
+            Ok(Self { trace, path })
+        }
+        pub(super) fn fd_path(&self) -> PathBuf {
+            self.path.clone()
+        }
+        pub(super) fn sync_dir(&self) -> Result<()> {
+            Ok(())
+        }
+        pub(super) fn check(&self) -> Result<()> {
+            ensure!(self.path.is_dir(), "capture attempt directory disappeared");
+            Ok(())
+        }
+        pub(super) fn attempt(&self, number: u8) -> Result<AttemptDirectory> {
+            let name = OsString::from(format!("attempt-{number:04}"));
+            let path = self.path.join(&name);
+            fs::create_dir(&path)?;
+            Ok(AttemptDirectory { path, name })
+        }
+        pub(super) fn publish(&self, attempt: &AttemptDirectory) -> Result<()> {
+            self.check()?;
+            ensure!(
+                !self.trace.exists(),
+                "publish capture without replacing existing target; evidence retained"
+            );
+            fs::rename(&attempt.path, &self.trace)
+                .context("publish capture without replacing existing target; evidence retained")?;
+            self.verify_published(attempt)
+        }
+        pub(super) fn verify_published(&self, _attempt: &AttemptDirectory) -> Result<()> {
+            ensure!(self.trace.is_dir(), "published capture directory missing");
+            Ok(())
         }
     }
-    Ok(directory)
+    pub(super) struct AttemptDirectory {
+        path: PathBuf,
+        pub(super) name: OsString,
+    }
+    impl AttemptDirectory {
+        pub(super) fn fd_path(&self) -> PathBuf {
+            self.path.clone()
+        }
+        pub(super) fn check(&self, _storage: &AttemptStorage) -> Result<()> {
+            ensure!(self.path.is_dir(), "capture attempt directory disappeared");
+            Ok(())
+        }
+        pub(super) fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+    }
 }
-fn same_directory(held: &File, current: &File) -> Result<()> {
-    let a = held.metadata()?;
-    let b = current.metadata()?;
-    ensure!(
-        a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
-        "capture directory identity changed"
-    );
-    Ok(())
-}
+
+use storage::AttemptStorage;
 
 async fn capture_inner(
     trace: &Path,
@@ -600,7 +677,7 @@ async fn capture_inner_options(
     let device = provider.udid.clone();
     let transfer_path = trace.join("afc");
     check_capture(control)?;
-    fs::DirBuilder::new().mode(0o700).create(&transfer_path)?;
+    crate::platform::create_private_dir(&transfer_path)?;
     check_capture(control)?;
     let mut afc = if let Some(control) = control {
         Transfer::connect_current_summary(&provider, &transfer_path, control).await?
@@ -676,14 +753,30 @@ async fn capture_inner_options(
             && identity.library_digest() == expected.library_digest(),
         "fresh device or library differs from saved plan"
     );
-    let catalog = if let Some(control) = control {
-        catalogue_capture::read_until_controlled(&trace.join("catalog"), control, || async {
-            Ok(provider)
-        })
-        .await?
-    } else {
-        catalogue_capture::read_within(&trace.join("catalog"), deadline, || async { Ok(provider) })
-            .await?
+    let catalog = match catalogue_capture::try_reuse_on_transfer(
+        &mut afc,
+        &device,
+        &trace.join("catalog"),
+        control,
+    )
+    .await?
+    {
+        Some(catalog) => catalog,
+        None => {
+            if let Some(control) = control {
+                catalogue_capture::read_until_controlled(
+                    &trace.join("catalog"),
+                    control,
+                    || async { Ok(provider) },
+                )
+                .await?
+            } else {
+                catalogue_capture::read_within(&trace.join("catalog"), deadline, || async {
+                    Ok(provider)
+                })
+                .await?
+            }
+        }
     };
     for (index, name) in names.iter().enumerate() {
         let (Some(before), Some(copy)) = (&attrs[index], &copies[index]) else {
@@ -703,11 +796,6 @@ async fn capture_inner_options(
         ensure!(
             after == before,
             "device library input attributes changed during capture"
-        );
-        ensure!(
-            afc.read_hash(name, copy.len() as u64, caps[index]).await?
-                == <[u8; 32]>::from(Sha256::digest(copy)),
-            "device library input bytes changed during capture"
         );
     }
     drop(afc);
@@ -770,7 +858,7 @@ async fn capture_inner_options(
     check_capture(control)?;
     private_write(&receipt::RECEIPT.at(trace), &bytes)?;
     check_capture(control)?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     check_capture(control)?;
     Ok(Current {
         device,

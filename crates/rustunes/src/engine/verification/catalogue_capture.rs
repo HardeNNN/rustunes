@@ -13,12 +13,14 @@ use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{DirBuilder, File, OpenOptions},
+    fs::File,
     future::Future,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::time::{Instant, timeout_at};
@@ -81,9 +83,7 @@ impl CaptureDirectory {
                 TEMP_ID.fetch_add(1, Ordering::Relaxed)
             )),
         };
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        crate::platform::create_private_dir(&path)
             .context("new private catalog capture directory required")?;
         Ok(Self {
             path,
@@ -96,6 +96,125 @@ struct Captured {
     database: PathBuf,
     wal: Option<PathBuf>,
     hashes: Vec<(String, u64, [u8; 32])>,
+}
+
+/// In-process catalog copy cache so back-to-back captures within one command
+/// (e.g. `snapshot` followed seconds later by `current`) verify live AFC
+/// stats across all three SQLite files and hardlink the exact bytes instead of
+/// re-downloading MediaLibrary.sqlitedb + WAL over Wi-Fi.
+struct CachedCatalog {
+    device: String,
+    dir: PathBuf,
+    stats: Vec<Option<Attributes>>,
+    hashes: Vec<(String, u64, [u8; 32])>,
+}
+static LAST_CATALOG: Mutex<Option<CachedCatalog>> = Mutex::new(None);
+
+/// Seed the in-process catalog cache from a warm-cached snapshot directory on
+/// disk so `current` immediately reuses it after verifying live AFC stats.
+pub(crate) fn seed_last_catalog(
+    device: &str,
+    dir: PathBuf,
+    stats: Vec<Option<Attributes>>,
+    hashes: Vec<(String, u64, [u8; 32])>,
+) {
+    if let Ok(mut guard) = LAST_CATALOG.lock() {
+        *guard = Some(CachedCatalog {
+            device: device.to_owned(),
+            dir,
+            stats,
+            hashes,
+        });
+    }
+}
+
+fn same_stat_slice(a: &[Option<Attributes>], b: &[Option<Attributes>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| match (left, right) {
+            (Some(l), Some(r)) => unchanged(l, r),
+            (None, None) => true,
+            _ => false,
+        })
+}
+
+fn try_reuse_catalog(
+    device: &str,
+    live_before: &[Option<Attributes>],
+    trace: &Path,
+    control: Option<&CaptureControl>,
+) -> Option<Captured> {
+    let cached = {
+        let guard = LAST_CATALOG.lock().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.device != device || !same_stat_slice(&entry.stats, live_before) {
+            return None;
+        }
+        (entry.dir.clone(), entry.hashes.clone())
+    };
+    let (src_dir, hashes) = cached;
+    for (index, (name, size, _)) in hashes.iter().enumerate() {
+        let src = src_dir.join(name);
+        let dst = trace.join(name);
+        if std::fs::metadata(&src).ok()?.len() != *size {
+            return None;
+        }
+        if std::fs::hard_link(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).ok()?;
+        }
+        let mut status = Dictionary::new();
+        status.insert("Name".into(), name.clone().into());
+        status.insert("CopiedBytes".into(), (*size).into());
+        status.insert("Copy".into(), "reused-matching-stats".into());
+        status.insert("Close".into(), "acknowledged".into());
+        save_plist_options(
+            &trace.join(format!("copy-{index}-status.plist")),
+            &Value::Dictionary(status),
+            control,
+        )
+        .ok()?;
+    }
+    for (index, attrs) in live_before.iter().enumerate() {
+        let mut row = Dictionary::new();
+        row.insert("Path".into(), remote(FILES[index]).into());
+        if let Some(values) = attrs {
+            let mut dict = Dictionary::new();
+            for (k, v) in values {
+                dict.insert(k.clone(), v.clone().into());
+            }
+            row.insert("Attributes".into(), Value::Dictionary(dict));
+        }
+        save_plist_options(
+            &trace.join(format!("after-{index}-attributes.plist")),
+            &Value::Dictionary(row),
+            control,
+        )
+        .ok()?;
+    }
+    let receipts = hashes
+        .iter()
+        .map(|(name, size, digest)| {
+            let mut row = Dictionary::new();
+            row.insert("Name".into(), name.clone().into());
+            row.insert("Bytes".into(), (*size).into());
+            row.insert("SHA256".into(), hex(digest).into());
+            Value::Dictionary(row)
+        })
+        .collect();
+    save_plist_options(
+        &trace.join("copies.plist"),
+        &Value::Array(receipts),
+        control,
+    )
+    .ok()?;
+    let wal = hashes
+        .iter()
+        .any(|(name, _, _)| name == FILES[1])
+        .then(|| trace.join(FILES[1]));
+    Some(Captured {
+        database: trace.join(FILES[0]),
+        wal,
+        hashes,
+    })
 }
 
 /// Local output guards run before discovery. The injected connector also lets
@@ -114,11 +233,7 @@ where
 {
     let mut file = output
         .map(|path| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
+            crate::platform::open_private_new(path)
                 .context("catalog output must be a new writable file")
         })
         .transpose()?;
@@ -183,6 +298,76 @@ where
     Fut: Future<Output = Result<DeviceProvider>>,
 {
     with_capture_options(Some(trace), deadline, None, true, connect, Ok).await
+}
+
+/// Fast path for `current.rs`, which already holds an open AFC `Transfer`:
+/// verify live stats across all three SQLite files on that existing connection
+/// and reuse `LAST_CATALOG` without opening a second Lockdown+TLS+AFC session.
+pub(crate) async fn try_reuse_on_transfer(
+    afc: &mut music_protocol::protocol::transfer::Transfer,
+    device: &str,
+    trace: &Path,
+    control: Option<&CaptureControl>,
+) -> Result<Option<music_protocol::catalogue::sqlite::Catalog>> {
+    check_control(control)?;
+    let has_cached = LAST_CATALOG
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_ref().is_some_and(|e| e.device == device));
+    if !has_cached {
+        return Ok(None);
+    }
+    let mut live_before = Vec::with_capacity(FILES.len());
+    for name in FILES {
+        check_control(control)?;
+        live_before.push(afc.stat(&remote(name)).await?);
+    }
+    let matches = LAST_CATALOG.lock().ok().is_some_and(|g| {
+        g.as_ref()
+            .is_some_and(|e| e.device == device && same_stat_slice(&e.stats, &live_before))
+    });
+    if !matches {
+        return Ok(None);
+    }
+    let capture = CaptureDirectory::create(Some(trace))?;
+    for (index, attrs) in live_before.iter().enumerate() {
+        let mut row = Dictionary::new();
+        row.insert("Path".into(), remote(FILES[index]).into());
+        if let Some(values) = attrs {
+            let mut dict = Dictionary::new();
+            for (k, v) in values {
+                dict.insert(k.clone(), v.clone().into());
+            }
+            row.insert("Attributes".into(), Value::Dictionary(dict));
+        }
+        save_plist_options(
+            &capture.path.join(format!("before-{index}-attributes.plist")),
+            &Value::Dictionary(row),
+            control,
+        )?;
+    }
+    let Some(snapshot) = try_reuse_catalog(device, &live_before, &capture.path, control) else {
+        let _ = std::fs::remove_dir_all(&capture.path);
+        return Ok(None);
+    };
+    let catalog =
+        parse_copied_snapshot_options(&snapshot.database, snapshot.wal.as_deref(), control)?;
+    let verified = catalog.source_hashes();
+    ensure!(
+        verified.database == snapshot.hashes[0].2 && verified.database_bytes == snapshot.hashes[0].1,
+        "local catalog database changed during parsing"
+    );
+    let wal = snapshot.hashes.get(1);
+    ensure!(
+        verified.wal == wal.map(|entry| entry.2)
+            && verified.wal_bytes == wal.map(|entry| entry.1),
+        "local catalog WAL changed during parsing"
+    );
+    check_control(control)?;
+    let untested = (!catalog.user_version_tested()).then(|| catalog.user_version());
+    keep(&capture, untested, true)?;
+    check_control(control)?;
+    Ok(Some(catalog))
 }
 
 /// `read_within` under an enclosing capture's control.
@@ -288,7 +473,15 @@ where
             .await
             .context("catalog AFC connection deadline")??
         };
-        let snapshot = capture_client(afc, &capture.path, deadline, control).await?;
+        let snapshot = capture_client(
+            afc,
+            &provider.udid,
+            &capture.path,
+            deadline,
+            control,
+            capture.retain,
+        )
+        .await?;
         let catalog =
             parse_copied_snapshot_options(&snapshot.database, snapshot.wal.as_deref(), control)?;
         let verified = catalog.source_hashes();
@@ -383,7 +576,7 @@ pub(crate) async fn library_state(
     trace: &Path,
     deadline: Instant,
 ) -> Result<Option<music_protocol::catalogue::sqlite::LibraryState>> {
-    DirBuilder::new().mode(0o700).create(trace)?;
+    crate::platform::create_private_dir(trace)?;
     let mut afc = timeout_at(
         deadline.min(Instant::now() + Duration::from_secs(20)),
         music_protocol::protocol::afc::connect_checked(provider),
@@ -396,9 +589,9 @@ pub(crate) async fn library_state(
     {
         return Ok(None);
     }
-    let snapshot = capture_client(afc, trace, deadline, None).await?;
+    let snapshot = capture_client(afc, &provider.udid, trace, deadline, None, true).await?;
     let scratch = CaptureDirectory::create(None)?;
-    let path = std::fs::canonicalize(&scratch.path)?;
+    let path = crate::platform::canonicalize(&scratch.path)?;
     let result = music_protocol::catalogue::sqlite::read_library_state(
         &snapshot.database,
         snapshot.wal.as_deref(),
@@ -426,12 +619,19 @@ fn parse_copied_snapshot_options(
 ) -> Result<music_protocol::catalogue::sqlite::Catalog> {
     check_control(control)?;
     let scratch = CaptureDirectory::create(None)?;
-    let path = std::fs::canonicalize(&scratch.path)?;
-    let held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&path)?;
-    let before = held.metadata()?;
+    let path = crate::platform::canonicalize(&scratch.path)?;
+    #[cfg(unix)]
+    let (_held, before) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let before = held.metadata()?;
+        (held, before)
+    };
+    #[cfg(not(unix))]
+    let before = std::fs::symlink_metadata(&path)?;
     check_control(control)?;
     let result = if let Some(control) = control {
         music_protocol::catalogue::sqlite::read_snapshot_current_with_control(
@@ -446,7 +646,7 @@ fn parse_copied_snapshot_options(
     };
     let after = std::fs::symlink_metadata(&path)?;
     ensure!(
-        after.is_dir() && before.dev() == after.dev() && before.ino() == after.ino(),
+        after.is_dir() && crate::platform::same_dir(&before, &after),
         "private catalog analysis directory changed; retained without cleanup"
     );
     // read_snapshot has dropped its own bounded child scratch before returning.
@@ -458,9 +658,11 @@ fn parse_copied_snapshot_options(
 
 async fn capture_client(
     mut afc: AfcClient,
+    device: &str,
     trace: &Path,
     deadline: Instant,
     control: Option<&CaptureControl>,
+    retain: bool,
 ) -> Result<Captured> {
     check_control(control)?;
     let before = attributes(&mut afc, trace, "before", deadline, control).await?;
@@ -469,15 +671,72 @@ async fn capture_client(
     if let Some(attrs) = &before[2] {
         regular_size(attrs)?;
     }
+    if let Some(reused) = try_reuse_catalog(device, &before, trace, control) {
+        if retain {
+            music_protocol::protocol::afc::release_pooled(afc);
+        }
+        return Ok(reused);
+    }
     let mut hashes = Vec::new();
     for (index, size) in [Some(database_size), wal_size].into_iter().enumerate() {
         let Some(size) = size else { continue };
         check_control(control)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(trace.join(FILES[index]))?;
+        // Per-file reuse: if MediaLibrary.sqlitedb itself did not change
+        // (e.g. only -wal grew during a 1-track sync), hardlink the verified
+        // cached copy instead of re-downloading 12+ MB over Wi-Fi. Stability
+        // is still verified live against `after[index]` below.
+        let reused_file = if retain {
+            let cached = LAST_CATALOG.lock().ok().and_then(|guard| {
+                let entry = guard.as_ref()?;
+                if entry.device != device {
+                    return None;
+                }
+                let cached_attr = entry.stats.get(index)?.as_ref()?;
+                let live_attr = before.get(index)?.as_ref()?;
+                if !unchanged(cached_attr, live_attr) {
+                    return None;
+                }
+                let (_, cached_size, digest) = entry
+                    .hashes
+                    .iter()
+                    .find(|(name, _, _)| name == FILES[index])?;
+                if *cached_size != size {
+                    return None;
+                }
+                let src = entry.dir.join(FILES[index]);
+                if std::fs::metadata(&src).ok()?.len() != size {
+                    return None;
+                }
+                Some((src, *digest))
+            });
+            if let Some((src, digest)) = cached {
+                let dst = trace.join(FILES[index]);
+                if std::fs::hard_link(&src, &dst).is_ok() || std::fs::copy(&src, &dst).is_ok() {
+                    let mut status = Dictionary::new();
+                    status.insert("Name".into(), FILES[index].into());
+                    status.insert("CopiedBytes".into(), size.into());
+                    status.insert("Copy".into(), "reused-matching-stats".into());
+                    status.insert("Close".into(), "acknowledged".into());
+                    save_plist_options(
+                        &trace.join(format!("copy-{index}-status.plist")),
+                        &Value::Dictionary(status),
+                        control,
+                    )?;
+                    hashes.push((FILES[index].to_owned(), size, digest));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if reused_file {
+            continue;
+        }
+        let file = crate::platform::open_private_new(&trace.join(FILES[index]))?;
         let mut copied_output = HashedFile {
             file,
             digest: Sha256::new(),
@@ -557,6 +816,17 @@ async fn capture_client(
     )?;
     check_control(control)?;
     check_capture_stability(&before, &after)?;
+    if retain {
+        music_protocol::protocol::afc::release_pooled(afc);
+        if let Ok(mut guard) = LAST_CATALOG.lock() {
+            *guard = Some(CachedCatalog {
+                device: device.to_owned(),
+                dir: trace.to_path_buf(),
+                stats: after,
+                hashes: hashes.clone(),
+            });
+        }
+    }
     Ok(Captured {
         database: trace.join(FILES[0]),
         wal: wal_size.map(|_| trace.join(FILES[1])),
@@ -715,12 +985,21 @@ fn save_plist(path: &Path, value: &Value) -> Result<()> {
     private_write(path, &bytes)
 }
 fn save_plist_options(path: &Path, value: &Value, control: Option<&CaptureControl>) -> Result<()> {
+    let durable = path.file_name().and_then(|n| n.to_str()) == Some("copies.plist");
     if control.is_some() {
         let mut bytes = CappedMetadata::new();
         value.to_writer_xml(&mut bytes)?;
-        private_write(path, bytes.bytes())
-    } else {
+        if durable {
+            private_write(path, bytes.bytes())
+        } else {
+            music_protocol::protocol::trace::trace_write(path, bytes.bytes())
+        }
+    } else if durable {
         save_plist(path, value)
+    } else {
+        let mut bytes = Vec::new();
+        value.to_writer_xml(&mut bytes)?;
+        music_protocol::protocol::trace::trace_write(path, &bytes)
     }
 }
 fn write_csv(

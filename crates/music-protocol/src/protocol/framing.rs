@@ -142,7 +142,7 @@ impl Atc {
     pub(crate) fn retain_raw(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         match &self.output {
             Some((output, _)) => output.write(path, bytes),
-            None => super::trace::private_write(path, bytes),
+            None => super::trace::trace_write(path, bytes),
         }
     }
     pub(crate) fn retain_xml(&self, path: &Path, value: &plist::Value) -> Result<()> {
@@ -153,7 +153,7 @@ impl Atc {
         } else {
             let mut xml = Vec::new();
             value.to_writer_xml(&mut xml)?;
-            super::trace::private_write(path, &xml)
+            super::trace::trace_write(path, &xml)
         }
     }
     /// Consume an intact live transport for pending-only simultaneous observation
@@ -198,13 +198,13 @@ impl Atc {
         }
         let mut frame = (length as u32).to_le_bytes().to_vec();
         frame.extend_from_slice(&payload);
-        super::trace::private_write(
+        super::trace::trace_write(
             &trace_dir.join(format!("{sequence:03}-outgoing.atc")),
             &frame,
         )?;
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, value).context("serializing outgoing ATC trace plist")?;
-        super::trace::private_write(
+        super::trace::trace_write(
             &trace_dir.join(format!("{sequence:03}-outgoing.plist")),
             &xml,
         )?;

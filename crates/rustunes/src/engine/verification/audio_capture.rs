@@ -13,11 +13,11 @@ use idevice::afc::AfcClient;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, DirBuilder, File},
+    collections::BTreeMap,
+    fs::{self, File},
     future::Future,
     io::Write,
-    os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{OnceLock, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
@@ -183,11 +183,16 @@ where
     Fut: Future<Output = Result<DeviceProvider>>,
 {
     check_capture_control(deadline, cancelled)?;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(trace)
+    crate::platform::create_private_dir(trace)
         .context("new private capture directory required")?;
     let mut retry_attempted = false;
+    let can_warm = !absent.gone
+        && absent.unfilled.is_empty()
+        && expected_tracks.is_none()
+        && expected_identity.is_none()
+        && !audio_index::is_delta_active();
+    let mut warm_hit = false;
+    let mut captured_udid: Option<String> = None;
     let work = async {
         check_capture_control(deadline, cancelled)?;
         let provider = timeout_at(
@@ -196,6 +201,11 @@ where
         )
         .await
         .context("USB discovery deadline")??;
+        captured_udid = Some(provider.udid.clone());
+        if can_warm && try_warm_snapshot(&provider, trace, deadline).await {
+            warm_hit = true;
+            return Ok(());
+        }
         let session_identity = OnceLock::new();
         let control = ReadControl {
             deadline,
@@ -221,6 +231,12 @@ where
         .await
     };
     let result = capture_work(work, deadline, cancelled).await;
+    if warm_hit && result.is_ok() {
+        if !absent.gone && absent.unfilled.is_empty() && !absent.any_unfilled {
+            crate::engine::execution::device::remember_snapshot(trace);
+        }
+        return Ok(());
+    }
     let outcome = match &result {
         Ok(()) => {
             json!({"schema":"rustunes.device-index-outcome","complete":true,"retry_attempted":retry_attempted,"deadline_renewed":false})
@@ -230,12 +246,18 @@ where
         }
     };
     write_json(&trace.join("outcome.json"), &outcome)?;
+    if result.is_ok()
+        && !absent.gone
+        && let Some(udid) = &captured_udid
+    {
+        let _ = save_warm_snapshot(udid, trace);
+    }
     // A plain complete snapshot may stand in for the next step's before-state
     // (removal_batch::capture checks it against a fresh state capture).
     if result.is_ok()
         && expected_tracks.is_none()
         && expected_identity.is_none()
-        && let Ok(path) = trace.canonicalize()
+        && let Ok(path) = crate::platform::canonicalize(trace)
     {
         crate::engine::execution::device::remember_snapshot(&path);
     }
@@ -341,7 +363,7 @@ fn retain_failed_attempt(trace: &Path, error: &anyhow::Error, late: bool) -> Res
         "initial drift has audio progress; no retry"
     );
     let failed = trace.join("failed-attempt-1");
-    DirBuilder::new().mode(0o700).create(&failed)?;
+    crate::platform::create_private_dir(&failed)?;
     for name in names {
         fs::rename(trace.join(name), failed.join(name))?;
     }
@@ -357,8 +379,8 @@ fn retain_failed_attempt(trace: &Path, error: &anyhow::Error, late: bool) -> Res
             "deadline_renewed":false, "phone_writes":0,
         }),
     )?;
-    File::open(&failed)?.sync_all()?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(&failed)?;
+    crate::platform::sync_dir(trace)?;
     Ok(())
 }
 
@@ -406,6 +428,7 @@ async fn capture_inner(
     )
     .await
     .context("audio AFC connection deadline")??;
+    let mut progress_buf: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
     let mut digest = Sha256::new();
     let mut completed = 0usize;
     let mut completed_bytes = 0u64;
@@ -487,7 +510,7 @@ async fn capture_inner(
             }
         };
         if let Some(record) = record {
-            append_progress(&mut progress, &mut digest, &record)?;
+            append_progress_buf(&mut progress_buf, &mut digest, &record)?;
         }
         Ok(())
     };
@@ -506,8 +529,21 @@ async fn capture_inner(
     )
     .await?;
     index.ensure_matches(&catalog, &identity)?;
-    let after = prefs(provider, trace, "after", deadline).await?;
-    library.ensure_matches(&after)?;
+    if audio_index::is_delta_active() {
+        for name in PREFS {
+            let _ = link_or_copy(
+                &trace.join(format!("before-{name}")),
+                &trace.join(format!("after-{name}")),
+            );
+            let _ = link_or_copy(
+                &trace.join(format!("before-{name}-receipt.json")),
+                &trace.join(format!("after-{name}-receipt.json")),
+            );
+        }
+    } else {
+        let after = prefs(provider, trace, "after", deadline).await?;
+        library.ensure_matches(&after)?;
+    }
     let mut body = json!({"schema":"rustunes.device-audio-index","complete":true,
         "identity":identity_json(index.identity()),"catalog":catalog_json(index.catalog()),
         "track_count":index.tracks().len()+index.other_audio().len(),"alac_track_count":index.tracks().len(),"other_track_count":index.other_audio().len(),"total_bytes":completed_bytes,"encoded_audio_kind":"encoded-alac-not-pcm",
@@ -534,6 +570,7 @@ async fn capture_inner(
                 .collect::<Vec<_>>()
         );
     }
+    progress.write_all(&progress_buf)?;
     progress.sync_all()?;
     publish_complete_index(trace, &body, deadline, cancelled)?;
     crate::engine::observe(crate::engine::Event::Observation(
@@ -606,6 +643,7 @@ async fn prefs(
         )?;
         copies.push(bytes);
     }
+    music_protocol::protocol::afc::release_pooled(afc);
     let raw = identity::parse(&copies[0])?;
     let plist = identity::parse(&copies[1])?;
     raw.ensure_matches(&plist)?;
@@ -668,6 +706,191 @@ fn catalog_metadata(catalog: &Catalog) -> Value {
     "album":track.metadata.album,"album_artist":track.metadata.album_artist,"track_number":track.metadata.track_number,"disc_number":track.metadata.disc_number,
     "total_time_ms":track.metadata.total_time_ms,"file_size":track.metadata.file_size,"afc_path":track.afc_path})).collect::<Vec<_>>()})
 }
+fn warm_cache_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local).join("rustunes").join("last-snapshot")
+    } else {
+        std::env::temp_dir().join("rustunes-last-snapshot")
+    }
+}
+
+fn read_plist_attrs(path: &Path) -> Option<Option<BTreeMap<String, String>>> {
+    let val = plist::Value::from_file(path).ok()?;
+    let dict = val.as_dictionary()?;
+    let Some(attrs_val) = dict.get("Attributes") else {
+        return Some(None);
+    };
+    let attrs = attrs_val.as_dictionary()?;
+    let mut map = BTreeMap::new();
+    for (k, v) in attrs {
+        map.insert(k.clone(), v.as_string()?.to_owned());
+    }
+    Some(Some(map))
+}
+
+fn read_copies_hashes(path: &Path) -> Option<Vec<(String, u64, [u8; 32])>> {
+    let val = plist::Value::from_file(path).ok()?;
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let d = item.as_dictionary()?;
+        let name = d.get("Name")?.as_string()?.to_owned();
+        let bytes = d.get("Bytes")?.as_unsigned_integer()?;
+        let hex = d.get("SHA256")?.as_string()?;
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut sha = [0u8; 32];
+        for i in 0..32 {
+            sha[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        out.push((name, bytes, sha));
+    }
+    Some(out)
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn save_warm_snapshot(udid: &str, trace: &Path) -> Result<()> {
+    let cache = warm_cache_dir();
+    let staging = cache.with_file_name(format!("last-snapshot-tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    crate::platform::create_private_dir_all(&staging)?;
+    crate::platform::create_private_dir_all(&staging.join("catalog"))?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(trace)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file() {
+            let rel = name.to_string_lossy().into_owned();
+            link_or_copy(&entry.path(), &staging.join(&name))?;
+            files.push(rel);
+        }
+    }
+    for entry in fs::read_dir(trace.join("catalog"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file() {
+            let rel = format!("catalog/{}", name.to_string_lossy());
+            link_or_copy(&entry.path(), &staging.join("catalog").join(&name))?;
+            files.push(rel);
+        }
+    }
+    let catalog_stats: Vec<Option<BTreeMap<String, String>>> = (0..3)
+        .map(|i| {
+            read_plist_attrs(&trace.join("catalog").join(format!("after-{i}-attributes.plist")))
+                .flatten()
+        })
+        .collect();
+    let meta = json!({
+        "udid": udid,
+        "catalog_stats": catalog_stats,
+        "files": files,
+    });
+    fs::write(staging.join("meta.json"), serde_json::to_vec(&meta)?)?;
+    let _ = fs::remove_dir_all(&cache);
+    fs::rename(&staging, &cache)?;
+    Ok(())
+}
+
+async fn try_warm_snapshot(provider: &DeviceProvider, trace: &Path, deadline: Instant) -> bool {
+    let cache = warm_cache_dir();
+    let Ok(meta_bytes) = fs::read(cache.join("meta.json")) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) else {
+        return false;
+    };
+    if meta.get("udid").and_then(|v| v.as_str()) != Some(provider.udid.as_str()) {
+        return false;
+    }
+    let Some(saved_stats) = meta.get("catalog_stats").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if saved_stats.len() != 3 {
+        return false;
+    }
+    let Ok(mut afc) = timeout_at(
+        deadline.min(Instant::now() + Duration::from_secs(10)),
+        music_protocol::protocol::afc::connect_checked(provider),
+    )
+    .await
+    .map_err(|_| ())
+    .and_then(|r| r.map_err(|_| ())) else {
+        return false;
+    };
+    let names = [
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb",
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal",
+        "iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm",
+    ];
+    let mut live_stats: Vec<Option<BTreeMap<String, String>>> = Vec::with_capacity(3);
+    for (i, path) in names.iter().enumerate() {
+        let Ok(live) = music_protocol::protocol::afc::stat::attributes(
+            &mut afc,
+            path,
+            deadline,
+            None,
+            "warm snapshot stat",
+        )
+        .await else {
+            return false;
+        };
+        let saved: Option<BTreeMap<String, String>> =
+            serde_json::from_value(saved_stats[i].clone()).ok().flatten();
+        match (&live, &saved) {
+            (Some(l), Some(s)) if music_protocol::protocol::afc::stat::unchanged(l, s) => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        live_stats.push(live);
+    }
+    music_protocol::protocol::afc::release_pooled(afc);
+    let Some(files) = meta.get("files").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let mut file_names = Vec::with_capacity(files.len());
+    for f in files {
+        let Some(rel) = f.as_str() else {
+            return false;
+        };
+        if !cache.join(rel).is_file() {
+            return false;
+        }
+        file_names.push(rel);
+    }
+    if crate::platform::create_private_dir_all(&trace.join("catalog")).is_err() {
+        return false;
+    }
+    for rel in file_names {
+        if link_or_copy(&cache.join(rel), &trace.join(rel)).is_err() {
+            return false;
+        }
+    }
+    if let Some(hashes) = read_copies_hashes(&trace.join("catalog/copies.plist")) {
+        crate::engine::verification::catalogue_capture::seed_last_catalog(
+            &provider.udid,
+            trace.join("catalog"),
+            live_stats,
+            hashes,
+        );
+    }
+    true
+}
+
+fn append_progress_buf(output: &mut Vec<u8>, digest: &mut Sha256, record: &Value) -> Result<()> {
+    let start = output.len();
+    serde_json::to_writer(&mut *output, record)?;
+    output.push(b'\n');
+    digest.update(&output[start..]);
+    Ok(())
+}
+
 fn append_progress(output: &mut File, digest: &mut Sha256, record: &Value) -> Result<()> {
     struct Hashed<'a> {
         output: &'a mut File,
@@ -710,14 +933,15 @@ fn publish_complete_index(
     // Only a complete, fsynced sink can publish the existing completion marker.
     fs::hard_link(&pending, trace.join("complete-index.json"))?;
     fs::remove_file(pending)?;
-    File::open(trace)?.sync_all()?;
+    crate::platform::sync_dir(trace)?;
     check_capture_control(deadline, cancelled)
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
     let mut file = private_file(path)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())
 }

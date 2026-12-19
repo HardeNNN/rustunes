@@ -6,7 +6,7 @@
 use super::afc;
 use super::afc::copy::{CHUNK, OPERATION};
 
-use super::trace::{OutputAllowance, OutputReservation, private_write};
+use super::trace::{OutputAllowance, OutputReservation, private_write, trace_write};
 use anyhow::{Context, Result, bail, ensure};
 use idevice::{
     IdeviceError,
@@ -33,9 +33,9 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 
 pub const MAX_ASSET: u64 = 32 * 1024 * 1024;
-/// Separate production audio bound; every other write_new (covers, the
-/// metadata pair) keeps MAX_ASSET, 32 MiB.
-pub const MAX_AUDIO: u64 = 64 * 1024 * 1024;
+/// Separate production audio bound (256 MiB); every other write_new (covers,
+/// the metadata pair) keeps MAX_ASSET, 32 MiB.
+pub const MAX_AUDIO: u64 = 256 * 1024 * 1024;
 pub const MAX_CATALOG: u64 = 64 * 1024 * 1024;
 const MAX_OPS: usize = 4096;
 const SUMMARY_FRAMES: usize = 8;
@@ -241,7 +241,8 @@ pub enum EvidenceMode {
 }
 
 pub struct Transfer {
-    afc: AfcClient,
+    afc: Option<AfcClient>,
+    poolable: bool,
     deadline: Instant,
     trace: PathBuf,
     sequence: usize,
@@ -284,7 +285,11 @@ impl Transfer {
         );
         control.check()?;
         Ok(Self {
-            afc: AfcClient::new(idevice::Idevice::new(Box::new(endpoint), "offline-only")),
+            afc: Some(AfcClient::new(idevice::Idevice::new(
+                Box::new(endpoint),
+                "offline-only",
+            ))),
+            poolable: false,
             deadline: control.deadline,
             trace: trace.to_owned(),
             sequence: 0,
@@ -355,6 +360,22 @@ impl Transfer {
     pub(crate) fn unlock_writes(&mut self) {
         self.writable = true;
     }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if self.poolable
+            && self.usable
+            && !self.failure_recorded
+            && self.active_read.is_none()
+            && let Some(afc) = self.afc.take()
+        {
+            crate::protocol::afc::release_pooled(afc);
+        }
+    }
+}
+
+impl Transfer {
 
     fn configure_output(&mut self, output: OutputAllowance) -> Result<()> {
         if self.readonly_summary {
@@ -462,7 +483,8 @@ impl Transfer {
         .await
         .context("AFC connection deadline")??;
         Ok(Self {
-            afc,
+            afc: Some(afc),
+            poolable: true,
             deadline,
             trace: trace.to_owned(),
             sequence: 0,
@@ -558,7 +580,7 @@ impl Transfer {
         } else {
             let mut xml = Vec::new();
             Value::Dictionary(record).to_writer_xml(&mut xml)?;
-            private_write(&self.trace.join(name), &xml)
+            trace_write(&self.trace.join(name), &xml)
         }
     }
 
@@ -581,13 +603,13 @@ impl Transfer {
         } else {
             let mut xml = Vec::new();
             value.to_writer_xml(&mut xml)?;
-            private_write(&path, &xml)
+            trace_write(&path, &xml)
         }
     }
     fn evidence_bytes(&self, name: &str, bytes: &[u8]) -> Result<()> {
         match &self.output {
             Some(output) => output.write(&self.trace.join(name), bytes),
-            None => private_write(&self.trace.join(name), bytes),
+            None => trace_write(&self.trace.join(name), bytes),
         }
     }
     fn evidence_reply(
@@ -615,7 +637,7 @@ impl Transfer {
             file.write_all(&reply.payload)?;
             file.finish()
         } else {
-            private_write(&path, &reply.serialize())
+            trace_write(&path, &reply.serialize())
         }
     }
 
@@ -796,7 +818,12 @@ impl Transfer {
             // Preserve status classification; control failures make the session unusable.
             let exchange = control
                 .run(OPERATION, "Current AFC operation deadline", async {
-                    Ok(self.afc.send_op(operation, header, payload).await)
+                    Ok(self
+                        .afc
+                        .as_mut()
+                        .expect("AFC connection present")
+                        .send_op(operation, header, payload)
+                        .await)
                 })
                 .await;
             match exchange {
@@ -815,7 +842,10 @@ impl Transfer {
         } else {
             timeout_at(
                 self.deadline.min(Instant::now() + OPERATION),
-                self.afc.send_op(operation, header, payload),
+                self.afc
+                    .as_mut()
+                    .expect("AFC connection present")
+                    .send_op(operation, header, payload),
             )
             .await
         };
@@ -1000,7 +1030,10 @@ impl Transfer {
             self.sequence += window.len();
             let replies = timeout_at(
                 self.deadline.min(Instant::now() + OPERATION),
-                afc::stat::pipelined(&mut self.afc, window),
+                afc::stat::pipelined(
+                    self.afc.as_mut().expect("AFC connection present"),
+                    window,
+                ),
             )
             .await;
             let replies = match replies {

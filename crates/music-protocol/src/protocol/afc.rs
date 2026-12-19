@@ -65,9 +65,44 @@ use idevice::{
     provider::IdeviceProvider,
     usbmuxd::errors::UsbmuxdError,
 };
+use std::sync::Mutex;
 use std::time::Duration;
 
 const CONNECT_ATTEMPTS: usize = 3;
+
+struct PooledAfc {
+    device: Option<String>,
+    client: Option<AfcClient>,
+}
+
+static AFC_POOL: Mutex<PooledAfc> = Mutex::new(PooledAfc {
+    device: None,
+    client: None,
+});
+
+/// Bind the in-process idle AFC pool to `udid`, discarding any connection from
+/// a different device. Connections are only ever pooled while this process is
+/// running and drop immediately on exit.
+pub fn set_pool_device(udid: &str) {
+    if let Ok(mut guard) = AFC_POOL.lock()
+        && guard.device.as_deref() != Some(udid)
+    {
+        guard.device = Some(udid.to_owned());
+        guard.client = None;
+    }
+}
+
+/// Park a clean, idle `AfcClient` for immediate reuse by the next AFC phase in
+/// this process. Packet numbering is reset to zero on checkout.
+pub fn release_pooled(afc: AfcClient) {
+    if let Ok(mut guard) = AFC_POOL.lock() {
+        guard.client = Some(AfcClient::new(afc.idevice));
+    }
+}
+
+fn take_pooled() -> Option<AfcClient> {
+    AFC_POOL.lock().ok().and_then(|mut guard| guard.client.take())
+}
 
 /// A new AFC connection that the phone refused, or closed before answering
 /// anything. Soon after another connection hashed files (GetFileHash, which
@@ -117,6 +152,11 @@ impl std::error::Error for Dropped {}
 /// numbers from zero is unchanged; the phone accepts the restarted numbering
 /// (checked).
 pub async fn connect_checked(provider: &dyn IdeviceProvider) -> Result<AfcClient, IdeviceError> {
+    if let Some(mut pooled) = take_pooled()
+        && pooled.get_device_info_raw().await.is_ok()
+    {
+        return Ok(AfcClient::new(pooled.idevice));
+    }
     let mut attempt = 1;
     loop {
         let result = async {

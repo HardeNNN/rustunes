@@ -25,7 +25,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -34,9 +33,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 
-/// Where usbmuxd keeps pairing records on Linux, one `<UDID>.plist` each.
+/// Where usbmuxd / Apple Mobile Device Service keeps pairing records, one `<UDID>.plist` each.
+#[cfg(unix)]
 pub(super) const PAIRING_RECORDS: &str = "/var/lib/lockdown";
+#[cfg(windows)]
+pub(super) const PAIRING_RECORDS: &str = r"C:\ProgramData\Apple\Lockdown";
 const SERVICE: &str = "_apple-mobdev2._tcp.local.";
 const LOCKDOWN_PORT: u16 = 62078;
 /// The phone's radio wakes its system for unicast datagrams to the echo (7)
@@ -228,23 +232,22 @@ impl Remembered {
     }
     /// Replaces the file whole, so a reader never sees half a value.
     fn write(&self, name: &str, value: &str, what: &str) {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let Some(directory) = &self.0 else {
             return;
         };
         let write = || -> std::io::Result<()> {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(directory)?;
+            crate::platform::create_private_dir_all(directory)?;
             let temporary = directory.join(format!(".{name}.tmp"));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temporary)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temporary)?;
             std::io::Write::write_all(&mut file, format!("{value}\n").as_bytes())?;
+            drop(file);
             std::fs::rename(temporary, directory.join(name))
         };
         if let Err(error) = write() {
@@ -357,6 +360,7 @@ struct Interface {
 /// Every interface that is up, not loopback or point-to-point and can
 /// multicast, with an IPv4 address, once each. The phone's network need not
 /// hold the default route: a VPN may.
+#[cfg(unix)]
 fn multicast_interfaces() -> Vec<Interface> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `list` is a valid place for the list's head; it is freed below.
@@ -402,9 +406,18 @@ fn multicast_interfaces() -> Vec<Interface> {
     unsafe { libc::freeifaddrs(list) };
     interfaces
 }
+#[cfg(not(unix))]
+fn multicast_interfaces() -> Vec<Interface> {
+    vec![Interface {
+        name: "default".to_owned(),
+        index: 0,
+        address: Ipv4Addr::UNSPECIFIED,
+    }]
+}
 /// Up, not loopback or point-to-point, and able to multicast. A link-local
 /// multicast cannot wake a phone across a routed tunnel, and would show its
 /// MAC to the tunnel's far end.
+#[cfg(unix)]
 fn wakes_through(flags: libc::c_uint) -> bool {
     let flags = flags as libc::c_int;
     flags & libc::IFF_UP != 0
@@ -413,6 +426,7 @@ fn wakes_through(flags: libc::c_uint) -> bool {
         && flags & libc::IFF_MULTICAST != 0
 }
 /// A socket whose multicasts leave by `interface` and stay on its link.
+#[cfg(unix)]
 fn wake_socket(interface: &Interface) -> std::io::Result<UdpSocket> {
     let socket = UdpSocket::bind((interface.address, 0))?;
     socket.set_multicast_ttl_v4(1)?;
@@ -439,6 +453,13 @@ fn wake_socket(interface: &Interface) -> std::io::Result<UdpSocket> {
     }
     Ok(socket)
 }
+#[cfg(not(unix))]
+fn wake_socket(interface: &Interface) -> std::io::Result<UdpSocket> {
+    let _ = interface.index;
+    let socket = UdpSocket::bind((interface.address, 0))?;
+    socket.set_multicast_ttl_v4(1)?;
+    Ok(socket)
+}
 
 /// The phone found in this scope, with its heartbeat and power assertion.
 pub(super) struct Found {
@@ -463,43 +484,90 @@ pub(super) async fn find(config: &WifiConfig, selected: Option<&str>) -> Result<
         config.pairing_records.display()
     );
     let remembered = Remembered(config.remembered.clone());
-    let (record, answer, unanswered) = match config.address {
-        Some(address) => (
-            record_at(address, records).await?,
-            Answer::at(address),
-            None,
-        ),
+    let mut confirmed: Option<(LockdownClient, bool)> = None;
+    let (provider, answer, unanswered) = match config.address {
+        Some(address) => {
+            let record = record_at(address, records).await?;
+            let answer = Answer::at(address);
+            let provider = DeviceProvider {
+                udid: record.udid,
+                route: Route::Wifi(Phone {
+                    address: answer.address,
+                    scope_id: answer.scope_id,
+                    pairing: Arc::new(record.pairing),
+                }),
+            };
+            (provider, answer, None)
+        }
         None => {
             let wake = remembered.known(&records);
             wake.unicast();
-            let found = browse(&records, selected, &wake).await?;
-            // A phone tried at its last address after no Bonjour answer may
-            // not answer there either.
-            let unanswered = found.is_empty().then(|| no_answer(&wake));
-            let (udid, answer) = choose(found, &wake)?;
-            let record = records
-                .into_iter()
-                .find(|record| record.udid == udid)
-                .expect("chosen phones come from the records");
-            (record, answer, unanswered)
+            // Fast path: if a single paired record has a remembered IP, try
+            // full Lockdown confirm directly (one TCP+TLS connect) before
+            // falling back to Bonjour browse.
+            let mut records = records;
+            let direct = if records.len() == 1 {
+                if let Some(addr) = remembered.get(&records[0].udid) {
+                    let candidate = DeviceProvider {
+                        udid: records[0].udid.clone(),
+                        route: Route::Wifi(Phone {
+                            address: addr,
+                            scope_id: 0,
+                            pairing: Arc::new(records[0].pairing.clone()),
+                        }),
+                    };
+                    match tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        confirm(&candidate, None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(session)) => Some((candidate, Answer::at(addr), session)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((provider, answer, session)) = direct {
+                confirmed = Some(session);
+                (provider, answer, None)
+            } else {
+                let found = browse(&records, selected, &wake).await?;
+                // A phone tried at its last address after no Bonjour answer may
+                // not answer there either.
+                let unanswered = found.is_empty().then(|| no_answer(&wake));
+                let (udid, answer) = choose(found, &wake)?;
+                let record = records
+                    .into_iter()
+                    .find(|record| record.udid == udid)
+                    .expect("chosen phones come from the records");
+                let provider = DeviceProvider {
+                    udid: record.udid,
+                    route: Route::Wifi(Phone {
+                        address: answer.address,
+                        scope_id: answer.scope_id,
+                        pairing: Arc::new(record.pairing),
+                    }),
+                };
+                (provider, answer, unanswered)
+            }
         }
     };
-    let provider = DeviceProvider {
-        udid: record.udid,
-        route: Route::Wifi(Phone {
-            address: answer.address,
-            scope_id: answer.scope_id,
-            pairing: Arc::new(record.pairing),
-        }),
-    };
     super::lock_phone(&provider.udid)?;
-    confirm(&provider, unanswered).await?;
+    let (lockdown, legacy) = match confirmed {
+        Some(session) => session,
+        None => confirm(&provider, unanswered).await?,
+    };
     remembered.set(&provider.udid, answer.address);
     // A name without a MAC leaves the last one remembered.
     if let Some(mac) = &answer.mac {
         remembered.set_mac(&provider.udid, mac);
     }
-    let (heartbeat, keep_awake) = held_awake(&provider).await;
+    music_protocol::protocol::afc::set_pool_device(&provider.udid);
+    let (heartbeat, keep_awake) = held_awake(&provider, lockdown, legacy).await;
     Ok(Found {
         provider,
         heartbeat,
@@ -852,7 +920,12 @@ fn preferred(addresses: &HashSet<ScopedIp>) -> Option<(IpAddr, u32)> {
 /// A paired session proves the phone accepts this host's record; the UDID it
 /// reports inside that session must be the one the record is filed under.
 /// `unanswered` explains a phone that does not answer at all.
-async fn confirm(provider: &DeviceProvider, unanswered: Option<String>) -> Result<()> {
+/// Returns the open paired `LockdownClient` and legacy flag so `held_awake` can
+/// start services without opening redundant Lockdown TCP+TLS sessions.
+async fn confirm(
+    provider: &DeviceProvider,
+    unanswered: Option<String>,
+) -> Result<(LockdownClient, bool)> {
     let Transport::Wifi(address) = provider.transport() else {
         unreachable!("Wi-Fi providers only");
     };
@@ -863,46 +936,149 @@ async fn confirm(provider: &DeviceProvider, unanswered: Option<String>) -> Resul
         Some(unanswered) => connected.context(unanswered)?,
         None => connected?,
     };
-    lockdown
+    let legacy = lockdown
         .start_session(&provider.get_pairing_file().await?)
         .await
         .context(
             "the phone refused this computer's pairing record over Wi-Fi; plug it in over USB, unlock it and tap Trust, then run again",
         )?;
-    let udid = lockdown
-        .get_value(Some("UniqueDeviceID"), None)
-        .await
-        .context("reading the phone's identifier over Wi-Fi")?;
+    // Fetch all device properties in one RPC instead of 4 sequential calls.
+    let all = lockdown.get_value(None, None).await.ok();
+    let udid_str = all
+        .as_ref()
+        .and_then(|v| v.as_dictionary())
+        .and_then(|d| d.get("UniqueDeviceID"))
+        .and_then(|v| v.as_string())
+        .map(str::to_owned);
+    let udid_str = match udid_str {
+        Some(u) => u,
+        None => lockdown
+            .get_value(Some("UniqueDeviceID"), None)
+            .await
+            .context("reading the phone's identifier over Wi-Fi")?
+            .as_string()
+            .unwrap_or_default()
+            .to_owned(),
+    };
     ensure!(
-        udid.as_string() == Some(provider.udid.as_str()),
+        udid_str.as_str() == provider.udid.as_str(),
         "the phone at {address} is not the device its pairing record names"
     );
-    super::describe(&mut lockdown).await;
-    Ok(())
+    if let Some(dict) = all.as_ref().and_then(|v| v.as_dictionary()) {
+        let get = |k: &str| {
+            dict.get(k)
+                .and_then(|v| v.as_string())
+                .unwrap_or("unknown")
+        };
+        tracing::info!(
+            "Phone: {}, iOS {} ({})",
+            get("ProductType"),
+            get("ProductVersion"),
+            get("BuildVersion")
+        );
+    } else {
+        super::describe(&mut lockdown).await;
+    }
+    Ok((lockdown, legacy))
 }
 
-/// Once a locked phone has decided to sleep (its idle timer runs out about
-/// 1.4 s after a wake), a new assertion no longer stops it: about 5 s later it
-/// announces SleepyTime and closes every connection. A phone that announces
-/// it right after being held is left to sleep, woken, and held again.
-const SLEEP_DECIDED: Duration = Duration::from_secs(6);
-const FALLING_ASLEEP: Duration = Duration::from_secs(3);
-const HOLD_ATTEMPTS: usize = 3;
-async fn held_awake(provider: &DeviceProvider) -> (Heartbeat, KeepAwake) {
-    let mut attempt = 1;
-    loop {
-        let heartbeat = Heartbeat::start(provider).await;
-        let keep_awake = KeepAwake::start(provider).await;
-        if attempt == HOLD_ATTEMPTS || !heartbeat.sleeps_within(SLEEP_DECIDED).await {
-            return (heartbeat, keep_awake);
-        }
-        attempt += 1;
-        tracing::debug!(
-            "The phone was falling asleep as it was held; holding it again, attempt {attempt} of {HOLD_ATTEMPTS}"
-        );
-        drop((heartbeat, keep_awake));
-        tokio::time::sleep(FALLING_ASLEEP).await;
+async fn connect_service_port(
+    provider: &DeviceProvider,
+    port: u16,
+    ssl: bool,
+    legacy: bool,
+) -> Result<Idevice, IdeviceError> {
+    let mut dev = provider.connect(port).await?;
+    if ssl {
+        let pairing = provider.get_pairing_file().await?;
+        dev.start_session(&pairing, legacy).await?;
     }
+    dev.set_udid(provider.udid.clone());
+    Ok(dev)
+}
+
+async fn held_awake(
+    provider: &DeviceProvider,
+    mut lockdown: LockdownClient,
+    legacy: bool,
+) -> (Heartbeat, KeepAwake) {
+    // Reuse the already-paired Lockdown session to start Heartbeat, KeepAwake,
+    // and one pre-warmed AFC connection concurrently, avoiding 3 redundant
+    // Lockdown TCP+TLS handshakes. All drop immediately when this run exits.
+    let hb_svc = lockdown.start_service(HeartbeatClient::service_name()).await.ok();
+    let aa_svc = lockdown.start_service(AssertionAgent::service_name()).await.ok();
+    let afc_svc = lockdown
+        .start_service(idevice::afc::AfcClient::service_name())
+        .await
+        .ok();
+    drop(lockdown);
+
+    let hb_fut = async {
+        let slept = Arc::new(AtomicBool::new(false));
+        let client = match hb_svc {
+            Some((port, ssl)) => match connect_service_port(provider, port, ssl, legacy).await {
+                Ok(dev) => HeartbeatClient::from_stream(dev).await,
+                Err(e) => Err(e),
+            },
+            None => HeartbeatClient::connect(provider).await,
+        };
+        let task = match client {
+            Ok(client) => Some(tokio::spawn(heartbeat(client, Arc::clone(&slept)))),
+            Err(error) => {
+                tracing::warn!(
+                    "The phone's heartbeat did not start, so it may close connections: {error}"
+                );
+                None
+            }
+        };
+        Heartbeat { task, slept }
+    };
+
+    // Connect Heartbeat and pre-warmed AFC concurrently, then immediately spawn
+    // KeepAwake in the background (so Heartbeat is already live when
+    // assertion_agent connects, without stalling the main push path by another
+    // TLS handshake). Both drop immediately when this run exits.
+    let afc_fut = async {
+        if let Some((port, ssl)) = afc_svc
+            && let Ok(dev) = connect_service_port(provider, port, ssl, legacy).await
+            && let Ok(afc) = idevice::afc::AfcClient::from_stream(dev).await
+        {
+            music_protocol::protocol::afc::release_pooled(afc);
+        }
+    };
+    let (hb, _) = tokio::join!(hb_fut, afc_fut);
+    let provider_ka = provider.clone();
+    let ka = KeepAwake(Some(tokio::spawn(async move {
+        let held = match aa_svc {
+            Some((port, ssl)) => match connect_service_port(&provider_ka, port, ssl, legacy).await {
+                Ok(mut dev) => {
+                    if assert(&mut dev).await {
+                        Some(dev)
+                    } else {
+                        assertion(&provider_ka).await
+                    }
+                }
+                Err(_) => assertion(&provider_ka).await,
+            },
+            None => assertion(&provider_ka).await,
+        };
+        let Some(mut held) = held else {
+            tracing::warn!(
+                "The phone did not take a Wi-Fi sync power assertion, so a locked phone may sleep"
+            );
+            return;
+        };
+        loop {
+            tokio::time::sleep(ASSERTION_RENEWAL).await;
+            match assertion(&provider_ka).await {
+                Some(next) => drop(std::mem::replace(&mut held, next)),
+                None => tracing::debug!(
+                    "The Wi-Fi sync power assertion was not renewed; the last one holds until it lapses"
+                ),
+            }
+        }
+    })));
+    (hb, ka)
 }
 
 /// Answers the phone's heartbeat (Marco, then Polo) while it lives, as
@@ -929,18 +1105,6 @@ impl Heartbeat {
             }
         };
         Self { task, slept }
-    }
-    /// Whether the phone announces sleep within `window`. A heartbeat that
-    /// could not connect, or ended otherwise, never reports it.
-    async fn sleeps_within(&self, window: Duration) -> bool {
-        let Some(task) = &self.task else {
-            return false;
-        };
-        let deadline = tokio::time::Instant::now() + window;
-        while !task.is_finished() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        self.slept.load(Ordering::Relaxed)
     }
 }
 impl Drop for Heartbeat {

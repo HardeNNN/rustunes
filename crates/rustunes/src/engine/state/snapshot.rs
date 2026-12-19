@@ -3,7 +3,6 @@
 use std::{
     fs::{self, File},
     io::Read,
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -137,6 +136,9 @@ fn open_inner(
         &identity,
         absent,
     )?;
+    if absent.gone == false && index.unfilled().is_empty() {
+        crate::engine::state::audio_index::seed_previous(&index);
+    }
     Ok(Snapshot {
         catalog_database: directory.join("catalog/MediaLibrary.sqlitedb"),
         catalog_wal: has_wal.then_some(wal),
@@ -152,9 +154,7 @@ fn open_inner(
 fn private_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.permissions().mode() & 0o777 == 0o700,
+        crate::platform::is_private_dir(&metadata),
         "snapshot directories must be nonsymlink private directories (mode 0700)"
     );
     Ok(())
@@ -162,7 +162,7 @@ fn private_directory(path: &Path) -> Result<()> {
 fn read_stable(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     let before = fs::symlink_metadata(path)?;
     ensure!(
-        before.is_file() && before.len() <= maximum && before.permissions().mode() & 0o077 == 0,
+        crate::platform::is_private_file(&before) && before.len() <= maximum,
         "snapshot input must be a bounded private regular file"
     );
     let mut file = File::open(path)?;
@@ -181,14 +181,7 @@ fn read_stable(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn same(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    after.is_file()
-        && before.dev() == after.dev()
-        && before.ino() == after.ino()
-        && before.len() == after.len()
-        && before.mtime() == after.mtime()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
+    crate::platform::same_file(before, after)
 }
 fn digest(value: &Value) -> Result<[u8; 32]> {
     let text = value.as_str().context("snapshot hash is missing")?;

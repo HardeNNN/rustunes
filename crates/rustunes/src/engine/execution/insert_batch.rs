@@ -875,24 +875,18 @@ pub(crate) async fn send_session<T: session::StartedOperation>(
             "discovered device differs from the captured state"
         );
         let found = provider.insert(found);
-        let afc = afc.insert(
+        let (afc_conn, live_conn) = tokio::try_join!(
             Transfer::connect_bounded(
                 found,
                 &send,
                 control.deadline,
                 guard_operations,
                 Arc::clone(&control.cancelled),
-            )
-            .await?,
-        );
-        crate::engine::execution::native_insert::batch_guard(afc, &state, &names).await?;
-        cover_stage_guard(afc, &state, &covered).await?;
-        for source in held.iter() {
-            source.check()?;
-        }
-        control.check()?;
-        let live = session
-            .insert(Session::connect(found, session_prepared, &send, control.deadline).await?);
+            ),
+            Session::connect(found, session_prepared, &send, control.deadline),
+        )?;
+        let afc = afc.insert(afc_conn);
+        let live = session.insert(live_conn);
         crate::engine::execution::native_insert::batch_guard(afc, &state, &names).await?;
         cover_stage_guard(afc, &state, &covered).await?;
         for source in held.iter() {
@@ -1701,13 +1695,16 @@ async fn settle_with(
         gone: removal.is_some(),
         ..Absent::NONE
     };
-    crate::engine::verification::audio_capture::capture_allowing(
-        &after_dir,
-        absent,
-        control,
-        device::provider,
-    )
-    .await?;
+    {
+        let _delta = crate::engine::state::audio_index::delta_scope(&tracks);
+        crate::engine::verification::audio_capture::capture_allowing(
+            &after_dir,
+            absent,
+            control,
+            device::provider,
+        )
+        .await?;
+    }
     let after = snapshot::open_allowing(&after_dir, absent)?;
     ensure!(
         before.index.gone().is_subset(&removing) && after.index.gone().is_subset(&removing),
